@@ -77,9 +77,10 @@ const WeightItem = React.memo(({
 type WeightSelectionScreenProps = {
     onNext: () => void;
     onBack?: () => void;
+    onDataChange?: (data: { weight: number }) => void;
 };
 
-const WeightSelectionScreen: React.FC<WeightSelectionScreenProps> = ({ onNext, onBack }) => {
+const WeightSelectionScreen: React.FC<WeightSelectionScreenProps> = ({ onNext, onBack, onDataChange }) => {
     const [unit, setUnit] = useState<'kg' | 'lbs'>('kg');
     const baseWeightKg = useRef(70.0); // Source of truth
     const [wholeNumber, setWholeNumber] = useState(70);
@@ -173,6 +174,18 @@ const WeightSelectionScreen: React.FC<WeightSelectionScreenProps> = ({ onNext, o
         } else {
             baseWeightKg.current = displayVal / 2.20462;
         }
+        // Notify parent of weight change (always in kg)
+        if (onDataChange) {
+            onDataChange({ weight: baseWeightKg.current });
+        }
+    };
+
+    const handleNext = () => {
+        // Ensure we send weight in kg
+        if (onDataChange) {
+            onDataChange({ weight: baseWeightKg.current });
+        }
+        onNext();
     };
 
     const renderItemWhole = useCallback(({ item, index }: { item: number; index: number }) => {
@@ -306,7 +319,7 @@ const WeightSelectionScreen: React.FC<WeightSelectionScreenProps> = ({ onNext, o
                 <View style={styles.footer}>
                     <Pressable
                         style={({ pressed }) => [styles.continueBtn, pressed && { opacity: 0.9 }]}
-                        onPress={() => onNext()}
+                        onPress={handleNext}
                     >
                         <Text style={styles.continueText}>Continue</Text>
                     </Pressable>

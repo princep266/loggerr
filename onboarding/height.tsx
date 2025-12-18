@@ -20,9 +20,10 @@ const VISIBLE_ITEMS = 20; // Number of items visible on screen
 type HeightSelectionScreenProps = {
     onNext: () => void;
     onBack?: () => void;
+    onDataChange?: (data: { height: number }) => void;
 };
 
-const HeightSelectionScreen: React.FC<HeightSelectionScreenProps> = ({ onNext, onBack }) => {
+const HeightSelectionScreen: React.FC<HeightSelectionScreenProps> = ({ onNext, onBack, onDataChange }) => {
     const [unit, setUnit] = useState<'ft' | 'cm'>('ft');
     const [heightCm, setHeightCm] = useState(178); // Default 5'10" approx
     const [heightInches, setHeightInches] = useState(70); // Default 5'10"
@@ -50,10 +51,16 @@ const HeightSelectionScreen: React.FC<HeightSelectionScreenProps> = ({ onNext, o
             const newCm = Math.round(heightInches * 2.54);
             setHeightCm(newCm);
             scrollToValue(newCm, minCm);
+            if (onDataChange) {
+                onDataChange({ height: newCm });
+            }
         } else {
             const newInches = Math.round(heightCm / 2.54);
             setHeightInches(newInches);
             scrollToValue(newInches, minInch);
+            if (onDataChange) {
+                onDataChange({ height: heightCm }); // Keep cm value
+            }
         }
     }, [unit]);
 
@@ -80,10 +87,26 @@ const HeightSelectionScreen: React.FC<HeightSelectionScreenProps> = ({ onNext, o
         if (value) {
             if (unit === 'cm') {
                 setHeightCm(value);
+                if (onDataChange) {
+                    onDataChange({ height: value }); // Already in cm
+                }
             } else {
                 setHeightInches(value);
+                if (onDataChange) {
+                    const heightCm = Math.round(value * 2.54); // Convert inches to cm
+                    onDataChange({ height: heightCm });
+                }
             }
         }
+    };
+
+    const handleNext = () => {
+        // Ensure we send height in cm
+        const heightInCm = unit === 'cm' ? heightCm : Math.round(heightInches * 2.54);
+        if (onDataChange) {
+            onDataChange({ height: heightInCm });
+        }
+        onNext();
     };
 
     const renderRulerItem = useCallback(({ item, index }: { item: number, index: number }) => {
@@ -201,7 +224,7 @@ const HeightSelectionScreen: React.FC<HeightSelectionScreenProps> = ({ onNext, o
                             styles.continueButton,
                             pressed && { opacity: 0.8 }
                         ]}
-                        onPress={() => onNext()}
+                        onPress={handleNext}
                     >
                         <Text style={styles.continueButtonText}>Continue</Text>
                     </Pressable>

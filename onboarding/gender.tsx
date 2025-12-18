@@ -16,10 +16,25 @@ type Gender = 'male' | 'female' | 'prefer-not-to-say';
 type GenderSelectionScreenProps = {
     onNext: () => void;
     onBack?: () => void;
+    onDataChange?: (data: { gender: string }) => void;
 };
 
-const GenderSelectionScreen: React.FC<GenderSelectionScreenProps> = ({ onNext, onBack }) => {
+const GenderSelectionScreen: React.FC<GenderSelectionScreenProps> = ({ onNext, onBack, onDataChange }) => {
     const [selectedGender, setSelectedGender] = useState<Gender>('male'); // Defaulting to male based on screenshot, or null
+
+    const handleGenderChange = (gender: Gender) => {
+        setSelectedGender(gender);
+        if (onDataChange && gender !== 'prefer-not-to-say') {
+            onDataChange({ gender });
+        }
+    };
+
+    const handleNext = () => {
+        if (onDataChange && selectedGender !== 'prefer-not-to-say') {
+            onDataChange({ gender: selectedGender });
+        }
+        onNext();
+    };
 
     return (
         <SafeAreaProvider>
@@ -43,7 +58,7 @@ const GenderSelectionScreen: React.FC<GenderSelectionScreenProps> = ({ onNext, o
                             styles.optionCard,
                             selectedGender === 'male' ? styles.optionCardSelected : styles.optionCardUnselected
                         ]}
-                        onPress={() => setSelectedGender('male')}
+                        onPress={() => handleGenderChange('male')}
                     >
                         <View style={styles.radioContainer}>
                             <View style={[
@@ -73,7 +88,7 @@ const GenderSelectionScreen: React.FC<GenderSelectionScreenProps> = ({ onNext, o
                             styles.optionCard,
                             selectedGender === 'female' ? styles.optionCardSelected : styles.optionCardUnselected
                         ]}
-                        onPress={() => setSelectedGender('female')}
+                        onPress={() => handleGenderChange('female')}
                     >
                         <View style={styles.radioContainer}>
                             <View style={[
@@ -99,7 +114,7 @@ const GenderSelectionScreen: React.FC<GenderSelectionScreenProps> = ({ onNext, o
                 </View>
 
                 {/* Prefer not to say */}
-                <Pressable onPress={() => setSelectedGender('prefer-not-to-say')}>
+                <Pressable onPress={() => handleGenderChange('prefer-not-to-say')}>
                     <Text style={[
                         styles.preferNotToSay,
                         selectedGender === 'prefer-not-to-say' && styles.preferNotToSaySelected
@@ -113,7 +128,7 @@ const GenderSelectionScreen: React.FC<GenderSelectionScreenProps> = ({ onNext, o
                             styles.continueBtn,
                             pressed && { opacity: 0.9 }
                         ]}
-                        onPress={() => onNext()}
+                        onPress={handleNext}
                     >
                         <Text style={styles.continueText}>Continue</Text>
                     </Pressable>

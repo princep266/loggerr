@@ -62,9 +62,10 @@ const AgeItem = React.memo(({ item, index, scrollY, itemHeight }: { item: number
 type AgeSelectionScreenProps = {
     onNext: () => void;
     onBack?: () => void;
+    onDataChange?: (data: { age: number }) => void;
 };
 
-const AgeSelectionScreen: React.FC<AgeSelectionScreenProps> = ({ onNext, onBack }) => {
+const AgeSelectionScreen: React.FC<AgeSelectionScreenProps> = ({ onNext, onBack, onDataChange }) => {
     const [selectedAge, setSelectedAge] = useState(23);
     const scrollY = useRef(new Animated.Value(0)).current;
     const flatListRef = useRef<Animated.FlatList<number>>(null);
@@ -90,7 +91,17 @@ const AgeSelectionScreen: React.FC<AgeSelectionScreenProps> = ({ onNext, onBack 
         const age = ages[index];
         if (age && age !== selectedAge) {
             setSelectedAge(age);
+            if (onDataChange) {
+                onDataChange({ age });
+            }
         }
+    };
+
+    const handleNext = () => {
+        if (onDataChange) {
+            onDataChange({ age: selectedAge });
+        }
+        onNext();
     };
 
     const renderItem = useCallback(({ item, index }: { item: number; index: number }) => {
@@ -158,7 +169,7 @@ const AgeSelectionScreen: React.FC<AgeSelectionScreenProps> = ({ onNext, onBack 
                             styles.continueButton,
                             pressed && { opacity: 0.8 }
                         ]}
-                        onPress={() => onNext()}
+                        onPress={handleNext}
                     >
                         <Text style={styles.continueButtonText}>Continue</Text>
                     </Pressable>

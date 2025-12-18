@@ -2,16 +2,19 @@ import { StatusBar, StyleSheet, Text, View, TextInput, TouchableOpacity, Pressab
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useState } from 'react';
 import Svg, { Path, Circle, Line } from 'react-native-svg';
+import { API_ENDPOINTS } from '../config/api';
+import { storage } from '../utils/storage';
 
 type SignUpScreenProps = {
     onNavigateBack?: () => void;
     onNavigateToLogin?: () => void;
-    onAuthComplete?: () => void;
+    onAuthComplete?: (source?: 'login' | 'signup') => void;
 };
 
 export default function SignUpScreen({ onNavigateBack, onNavigateToLogin, onAuthComplete }: SignUpScreenProps) {
     const [showPassword, setShowPassword] = useState(false);
     const [showConfirmPassword, setShowConfirmPassword] = useState(false);
+    const [username, setUsername] = useState('');
     const [email, setEmail] = useState('');
     const [password, setPassword] = useState('');
     const [confirmPassword, setConfirmPassword] = useState('');
@@ -20,14 +23,30 @@ export default function SignUpScreen({ onNavigateBack, onNavigateToLogin, onAuth
     const [otpStateId, setOtpStateId] = useState('');
     const [statusText, setStatusText] = useState('');
     const [isSending, setIsSending] = useState(false);
+    const [isVerifying, setIsVerifying] = useState(false);
     const EMAIL_OTP_API_KEY = '96f4330c-17da-48c5-a5e6-ef46cee5dd99';
     const EMAIL_OTP_API_SECRET = 'd4tso5lvrvjs73kpte40.abqXmkL6gtctjt9XNdQzRi';
     const MOJOAUTH_SEND_OTP_URL = 'https://api.mojoauth.com/users/emailotp';
     const MOJOAUTH_VERIFY_OTP_URL = 'https://api.mojoauth.com/users/emailotp/verify';
 
+    // Email validation helper
+    const isValidEmail = (email: string) => {
+        const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+        return emailRegex.test(email.trim());
+    };
+
     const sendOtp = async () => {
+        // Validation
+        if (!username.trim()) {
+            setStatusText('Please enter a username.');
+            return;
+        }
         if (!email.trim()) {
             setStatusText('Enter your email to receive an OTP.');
+            return;
+        }
+        if (!isValidEmail(email)) {
+            setStatusText('Please enter a valid email address.');
             return;
         }
         if (!password || password.length < 6) {
@@ -48,26 +67,41 @@ export default function SignUpScreen({ onNavigateBack, onNavigateToLogin, onAuth
                     'X-API-Key': EMAIL_OTP_API_KEY,
                     'X-API-Secret': EMAIL_OTP_API_SECRET,
                 },
-                body: JSON.stringify({ email }),
+                body: JSON.stringify({ email: email.trim() }),
             });
             const data = await resp.json().catch(() => ({}));
+            
+            // Log the response for debugging
+            console.log('OTP Send Response:', {
+                status: resp.status,
+                ok: resp.ok,
+                data: data
+            });
+            
             if (!resp.ok) {
-                throw new Error(data?.message || 'Failed to send OTP. Please try again.');
+                const errorMsg = data?.message || data?.error || `Failed to send OTP (Status: ${resp.status})`;
+                console.error('OTP Send Error:', errorMsg, data);
+                throw new Error(errorMsg);
             }
             // MojoAuth returns state_id for verification
             if (data?.state_id) {
                 setOtpStateId(data.state_id);
+                console.log('OTP State ID saved:', data.state_id);
+            } else {
+                console.warn('No state_id in response:', data);
+                throw new Error('Failed to get OTP verification ID. Please try again.');
             }
             setOtpSent(true);
             setStatusText('OTP sent to your email. Enter it below.');
         } catch (err: any) {
+            console.error('Send OTP Error:', err);
             setStatusText(err?.message || 'Unable to send OTP right now.');
         } finally {
             setIsSending(false);
         }
     };
 
-    const verifyOtp = async () => {
+    const verifyOtpAndRegister = async () => {
         if (!otpStateId) {
             setStatusText('Send OTP first.');
             return;
@@ -76,25 +110,117 @@ export default function SignUpScreen({ onNavigateBack, onNavigateToLogin, onAuth
             setStatusText('Enter the OTP sent to your email.');
             return;
         }
+        if (!email.trim()) {
+            setStatusText('Email is required.');
+            return;
+        }
+        setIsVerifying(true);
         setStatusText('Verifying OTP...');
         try {
-            const resp = await fetch(MOJOAUTH_VERIFY_OTP_URL, {
+            // Step 1: Verify OTP with MojoAuth
+            const otpVerifyBody: any = { 
+                state_id: otpStateId, 
+                otp: otpInput.trim() 
+            };
+            
+            // Some OTP services require email in verification, let's include it
+            const otpResp = await fetch(MOJOAUTH_VERIFY_OTP_URL, {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
                     'X-API-Key': EMAIL_OTP_API_KEY,
                     'X-API-Secret': EMAIL_OTP_API_SECRET,
                 },
-                body: JSON.stringify({ state_id: otpStateId, otp: otpInput.trim() }),
+                body: JSON.stringify(otpVerifyBody),
             });
-            const data = await resp.json().catch(() => ({}));
-            if (!resp.ok) {
-                throw new Error(data?.message || 'Invalid OTP. Please try again.');
+            
+            const otpData = await otpResp.json().catch(() => ({}));
+            
+            // Log the response for debugging
+            console.log('OTP Verification Response:', {
+                status: otpResp.status,
+                ok: otpResp.ok,
+                data: otpData,
+                state_id: otpStateId,
+                otp_length: otpInput.trim().length
+            });
+            
+            if (!otpResp.ok) {
+                // More specific error messages
+                let errorMsg = 'Invalid OTP. Please try again.';
+                if (otpData?.message) {
+                    errorMsg = otpData.message;
+                } else if (otpData?.error) {
+                    errorMsg = otpData.error;
+                } else if (otpResp.status === 400) {
+                    errorMsg = 'Invalid OTP format. Please check and try again.';
+                } else if (otpResp.status === 401) {
+                    errorMsg = 'Invalid or expired OTP. Please request a new one.';
+                } else if (otpResp.status === 404) {
+                    errorMsg = 'OTP session not found. Please request a new OTP.';
+                }
+                console.error('OTP Verification Error:', {
+                    status: otpResp.status,
+                    message: errorMsg,
+                    response: otpData
+                });
+                throw new Error(errorMsg);
             }
-            setStatusText('Verified! Creating your account…');
-            onAuthComplete && onAuthComplete();
+
+            // Step 2: OTP verified, now register user with backend
+            setStatusText('OTP verified! Creating your account...');
+            const registerResp = await fetch(API_ENDPOINTS.REGISTER, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({
+                    username: username.trim(),
+                    email: email.trim(),
+                    password: password,
+                }),
+            });
+
+            const registerData = await registerResp.json().catch(() => ({}));
+            
+            // Log registration response for debugging
+            console.log('Registration Response:', {
+                status: registerResp.status,
+                ok: registerResp.ok,
+                data: registerData
+            });
+            
+            if (!registerResp.ok) {
+                const errorMsg = registerData?.message || registerData?.error || `Registration failed (Status: ${registerResp.status})`;
+                console.error('Registration Error:', errorMsg, registerData);
+                throw new Error(errorMsg);
+            }
+
+            // Step 3: Store tokens and user data so onboarding can save profile fields
+            if (registerData?.data?.accessToken) {
+                await storage.setAccessToken(registerData.data.accessToken);
+                console.log('Access token stored after signup');
+            }
+            if (registerData?.data?.refreshToken) {
+                await storage.setRefreshToken(registerData.data.refreshToken);
+                console.log('Refresh token stored after signup');
+            }
+            if (registerData?.data?.user) {
+                await storage.setUserData(registerData.data.user);
+                console.log('User data stored after signup');
+            }
+
+            setStatusText('Account created successfully!');
+            // Call onAuthComplete after a short delay to show success message
+            setTimeout(() => {
+                onAuthComplete && onAuthComplete('signup');
+            }, 500);
         } catch (err: any) {
-            setStatusText(err?.message || 'Invalid OTP. Please try again.');
+            console.error('Signup Error:', err);
+            const errorMessage = err?.message || 'Registration failed. Please try again.';
+            setStatusText(errorMessage);
+        } finally {
+            setIsVerifying(false);
         }
     };
 
@@ -113,6 +239,17 @@ export default function SignUpScreen({ onNavigateBack, onNavigateToLogin, onAuth
                 {/* Header */}
                 <Text style={styles.title}>Create an account</Text>
 
+                {/* Username Input */}
+                <TextInput
+                    style={styles.input}
+                    placeholder="Username"
+                    placeholderTextColor="#9CA3AF"
+                    autoCapitalize="none"
+                    value={username}
+                    onChangeText={setUsername}
+                    editable={!otpSent}
+                />
+
                 {/* Email Input */}
                 <TextInput
                     style={styles.input}
@@ -122,6 +259,7 @@ export default function SignUpScreen({ onNavigateBack, onNavigateToLogin, onAuth
                     autoCapitalize="none"
                     value={email}
                     onChangeText={setEmail}
+                    editable={!otpSent}
                 />
 
                 {/* Password Input */}
@@ -134,6 +272,7 @@ export default function SignUpScreen({ onNavigateBack, onNavigateToLogin, onAuth
                         autoCapitalize="none"
                         value={password}
                         onChangeText={setPassword}
+                        editable={!otpSent}
                     />
                     <Pressable
                         style={styles.eyeIcon}
@@ -165,6 +304,7 @@ export default function SignUpScreen({ onNavigateBack, onNavigateToLogin, onAuth
                         autoCapitalize="none"
                         value={confirmPassword}
                         onChangeText={setConfirmPassword}
+                        editable={!otpSent}
                     />
                     <Pressable
                         style={styles.eyeIcon}
@@ -206,13 +346,23 @@ export default function SignUpScreen({ onNavigateBack, onNavigateToLogin, onAuth
                             onChangeText={setOtpInput}
                         />
                         <TouchableOpacity
-                            style={styles.signUpButton}
-                            onPress={verifyOtp}
+                            style={[styles.signUpButton, isVerifying && { opacity: 0.6 }]}
+                            onPress={verifyOtpAndRegister}
+                            disabled={isVerifying}
                         >
-                            <Text style={styles.signUpButtonText}>Verify OTP</Text>
+                            <Text style={styles.signUpButtonText}>{isVerifying ? 'Creating account...' : 'Verify OTP & Sign Up'}</Text>
                         </TouchableOpacity>
-                        <TouchableOpacity onPress={sendOtp} style={{ alignSelf: 'center', marginBottom: 12 }}>
-                            <Text style={{ color: '#000', fontWeight: '600' }}>Resend OTP</Text>
+                        <TouchableOpacity 
+                            onPress={() => {
+                                setOtpInput(''); // Clear OTP input when resending
+                                sendOtp();
+                            }} 
+                            style={{ alignSelf: 'center', marginBottom: 12 }}
+                            disabled={isSending}
+                        >
+                            <Text style={{ color: '#000', fontWeight: '600', opacity: isSending ? 0.5 : 1 }}>
+                                {isSending ? 'Resending...' : 'Resend OTP'}
+                            </Text>
                         </TouchableOpacity>
                     </>
                 )}
@@ -221,7 +371,11 @@ export default function SignUpScreen({ onNavigateBack, onNavigateToLogin, onAuth
                     <Text
                         style={[
                             styles.statusText,
-                            statusText.toLowerCase().includes('invalid otp') && { color: '#B00020', fontSize: 18, fontWeight: '700' },
+                            (statusText.toLowerCase().includes('invalid') || statusText.toLowerCase().includes('failed') || statusText.toLowerCase().includes('error') || statusText.toLowerCase().includes('already exists')) 
+                                ? { color: '#B00020', fontSize: 14, fontWeight: '600' }
+                                : statusText.toLowerCase().includes('successfully')
+                                ? { color: '#10B981', fontSize: 14, fontWeight: '600' }
+                                : { color: '#6B7280', fontSize: 14 },
                         ]}
                     >
                         {statusText}

@@ -40,10 +40,25 @@ const activityOptions = [
 type ActivitySelectionScreenProps = {
     onNext: () => void;
     onBack?: () => void;
+    onDataChange?: (data: { activity: string }) => void;
 };
 
-const ActivitySelectionScreen: React.FC<ActivitySelectionScreenProps> = ({ onNext, onBack }) => {
+const ActivitySelectionScreen: React.FC<ActivitySelectionScreenProps> = ({ onNext, onBack, onDataChange }) => {
     const [selectedActivity, setSelectedActivity] = useState<ActivityLevel | null>('sometimes');
+
+    const handleActivityChange = (activity: ActivityLevel) => {
+        setSelectedActivity(activity);
+        if (onDataChange) {
+            onDataChange({ activity });
+        }
+    };
+
+    const handleNext = () => {
+        if (selectedActivity && onDataChange) {
+            onDataChange({ activity: selectedActivity });
+        }
+        onNext();
+    };
 
     return (
         <SafeAreaProvider>
@@ -75,7 +90,7 @@ const ActivitySelectionScreen: React.FC<ActivitySelectionScreenProps> = ({ onNex
                                         styles.optionCard,
                                         isSelected ? styles.optionCardSelected : styles.optionCardUnselected
                                     ]}
-                                    onPress={() => setSelectedActivity(option.id as ActivityLevel)}
+                                    onPress={() => handleActivityChange(option.id as ActivityLevel)}
                                 >
                                     <View style={styles.textContainer}>
                                         <Text style={[
@@ -116,7 +131,7 @@ const ActivitySelectionScreen: React.FC<ActivitySelectionScreenProps> = ({ onNex
                             !selectedActivity && styles.continueBtnDisabled,
                             pressed && selectedActivity && { opacity: 0.9 }
                         ]}
-                        onPress={() => selectedActivity && onNext()}
+                        onPress={handleNext}
                         disabled={!selectedActivity}
                     >
                         <Text style={styles.continueText}>Continue</Text>

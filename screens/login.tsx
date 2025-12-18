@@ -1,92 +1,131 @@
 import { StatusBar, StyleSheet, Text, View, TextInput, TouchableOpacity } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useState } from 'react';
+import { API_ENDPOINTS } from '../config/api';
+import { storage } from '../utils/storage';
 
 type LoginScreenProps = {
     onNavigateBack?: () => void;
     onNavigateToSignUp?: () => void;
     onNavigateToForgotPassword?: () => void;
-    onAuthComplete?: () => void;
+    onAuthComplete?: (source?: 'login' | 'signup') => void;
 };
 
 export default function LoginScreen({ onNavigateBack, onNavigateToSignUp, onNavigateToForgotPassword, onAuthComplete }: LoginScreenProps) {
     const [email, setEmail] = useState('');
     const [password, setPassword] = useState('');
-    const [otpSent, setOtpSent] = useState(false);
-    const [otpInput, setOtpInput] = useState('');
-    const [otpStateId, setOtpStateId] = useState('');
     const [statusText, setStatusText] = useState('');
-    const [isSending, setIsSending] = useState(false);
-    const EMAIL_OTP_API_KEY = '96f4330c-17da-48c5-a5e6-ef46cee5dd99';
-    const EMAIL_OTP_API_SECRET = 'd4tso5lvrvjs73kpte40.abqXmkL6gtctjt9XNdQzRi';
-    const MOJOAUTH_SEND_OTP_URL = 'https://api.mojoauth.com/users/emailotp';
-    const MOJOAUTH_VERIFY_OTP_URL = 'https://api.mojoauth.com/users/emailotp/verify';
+    const [isLoading, setIsLoading] = useState(false);
 
-    const sendOtp = async () => {
+    // Email validation helper
+    const isValidEmail = (email: string) => {
+        const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+        return emailRegex.test(email.trim());
+    };
+
+    const handleLogin = async () => {
         if (!email.trim()) {
-            setStatusText('Enter your email to receive an OTP.');
+            setStatusText('Please enter your email.');
+            return;
+        }
+        if (!isValidEmail(email)) {
+            setStatusText('Please enter a valid email address.');
             return;
         }
         if (!password) {
-            setStatusText('Enter your password.');
+            setStatusText('Please enter your password.');
             return;
         }
-        setIsSending(true);
-        setStatusText('Sending OTP...');
-        try {
-            const resp = await fetch(MOJOAUTH_SEND_OTP_URL, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'X-API-Key': EMAIL_OTP_API_KEY,
-                    'X-API-Secret': EMAIL_OTP_API_SECRET,
-                },
-                body: JSON.stringify({ email }),
-            });
-            const data = await resp.json().catch(() => ({}));
-            if (!resp.ok) {
-                throw new Error(data?.message || 'Failed to send OTP. Please try again.');
-            }
-            if (data?.state_id) {
-                setOtpStateId(data.state_id);
-            }
-            setOtpSent(true);
-            setStatusText('OTP sent to your email. Enter it below.');
-        } catch (err: any) {
-            setStatusText(err?.message || 'Unable to send OTP right now.');
-        } finally {
-            setIsSending(false);
-        }
-    };
 
-    const verifyOtp = async () => {
-        if (!otpStateId) {
-            setStatusText('Send OTP first.');
-            return;
-        }
-        if (!otpInput.trim()) {
-            setStatusText('Enter the OTP sent to your email.');
-            return;
-        }
-        setStatusText('Verifying OTP...');
+        setIsLoading(true);
+        setStatusText('Logging in...');
+
         try {
-            const resp = await fetch(MOJOAUTH_VERIFY_OTP_URL, {
+            const loginData = {
+                email: email.trim(),
+                password: password,
+            };
+
+            console.log('Login attempt:', { email: loginData.email, passwordLength: password.length });
+            console.log('Login URL:', API_ENDPOINTS.LOGIN);
+
+            const response = await fetch(API_ENDPOINTS.LOGIN, {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
-                    'X-API-Key': EMAIL_OTP_API_KEY,
-                    'X-API-Secret': EMAIL_OTP_API_SECRET,
                 },
-                body: JSON.stringify({ state_id: otpStateId, otp: otpInput.trim() }),
+                body: JSON.stringify(loginData),
             });
-            const data = await resp.json().catch(() => ({}));
-            if (!resp.ok) {
-                throw new Error(data?.message || 'Invalid OTP. Please try again.');
+
+            console.log('Login Response Status:', response.status, response.ok);
+
+            // Try to parse JSON response
+            let data;
+            try {
+                const text = await response.text();
+                console.log('Login Response Text:', text);
+                data = text ? JSON.parse(text) : {};
+            } catch (parseError) {
+                console.error('Failed to parse response:', parseError);
+                data = {};
             }
-            setStatusText('Verified! Logging you in…');
-            onAuthComplete && onAuthComplete();
+
+            console.log('Login Response Data:', data);
+
+            if (!response.ok) {
+                // More specific error messages
+                let errorMsg = 'Login failed. Please try again.';
+                
+                if (data?.message) {
+                    errorMsg = data.message;
+                } else if (data?.error) {
+                    errorMsg = data.error;
+                } else if (response.status === 401) {
+                    errorMsg = 'Invalid email or password. Please check your credentials.';
+                } else if (response.status === 404) {
+                    errorMsg = 'User not found. Please check your email.';
+                } else if (response.status === 400) {
+                    errorMsg = 'Invalid request. Please check your input.';
+                } else if (response.status === 0 || !response.status) {
+                    errorMsg = 'Network error. Please check your connection and try again.';
+                } else {
+                    errorMsg = `Login failed (Status: ${response.status}). Please try again.`;
+                }
+                
+                console.error('Login Error:', {
+                    status: response.status,
+                    message: errorMsg,
+                    data: data
+                });
+                
+                throw new Error(errorMsg);
+            }
+
+            // Store tokens and user data
+            if (data?.data?.accessToken) {
+                await storage.setAccessToken(data.data.accessToken);
+                console.log('Access token stored');
+            }
+            if (data?.data?.refreshToken) {
+                await storage.setRefreshToken(data.data.refreshToken);
+                console.log('Refresh token stored');
+            }
+            if (data?.data?.user) {
+                await storage.setUserData(data.data.user);
+                console.log('User data stored');
+            }
+
+            setStatusText('Login successful!');
+            // Call onAuthComplete after a short delay to show success message
+            setTimeout(() => {
+                onAuthComplete && onAuthComplete('login');
+            }, 500);
         } catch (err: any) {
-            setStatusText(err?.message || 'Invalid OTP. Please try again.');
+            console.error('Login Exception:', err);
+            const errorMessage = err?.message || 'Login failed. Please check your credentials and try again.';
+            setStatusText(errorMessage);
+        } finally {
+            setIsLoading(false);
         }
     };
 
@@ -135,41 +174,23 @@ export default function LoginScreen({ onNavigateBack, onNavigateToSignUp, onNavi
                 </TouchableOpacity>
 
                 {/* Login Button */}
-                {!otpSent ? (
-                    <TouchableOpacity
-                        style={[styles.loginButton, isSending && { opacity: 0.6 }]}
-                        onPress={sendOtp}
-                        disabled={isSending}
-                    >
-                        <Text style={styles.loginButtonText}>{isSending ? 'Sending...' : 'Send OTP & Login'}</Text>
-                    </TouchableOpacity>
-                ) : (
-                    <>
-                        <TextInput
-                            style={styles.input}
-                            placeholder="Enter OTP"
-                            placeholderTextColor="#9CA3AF"
-                            keyboardType="number-pad"
-                            value={otpInput}
-                            onChangeText={setOtpInput}
-                        />
-                        <TouchableOpacity
-                            style={styles.loginButton}
-                            onPress={verifyOtp}
-                        >
-                            <Text style={styles.loginButtonText}>Verify OTP</Text>
-                        </TouchableOpacity>
-                        <TouchableOpacity onPress={sendOtp} style={{ alignSelf: 'center', marginBottom: 12 }}>
-                            <Text style={{ color: '#000', fontWeight: '600' }}>Resend OTP</Text>
-                        </TouchableOpacity>
-                    </>
-                )}
+                <TouchableOpacity
+                    style={[styles.loginButton, isLoading && { opacity: 0.6 }]}
+                    onPress={handleLogin}
+                    disabled={isLoading}
+                >
+                    <Text style={styles.loginButtonText}>{isLoading ? 'Logging in...' : 'Log In'}</Text>
+                </TouchableOpacity>
 
                 {statusText ? (
                     <Text
                         style={[
                             styles.statusText,
-                            statusText.toLowerCase().includes('invalid otp') && { color: '#B00020', fontSize: 18, fontWeight: '700' },
+                            (statusText.toLowerCase().includes('failed') || statusText.toLowerCase().includes('error') || statusText.toLowerCase().includes('incorrect')) 
+                                ? { color: '#B00020', fontSize: 14, fontWeight: '600' }
+                                : statusText.toLowerCase().includes('successful')
+                                ? { color: '#10B981', fontSize: 14, fontWeight: '600' }
+                                : { color: '#6B7280', fontSize: 14 },
                         ]}
                     >
                         {statusText}

@@ -1,7 +1,7 @@
 
 
 import * as React from 'react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   StatusBar,
   StyleSheet,
@@ -28,6 +28,8 @@ import AgeSelectionScreen from './onboarding/age';
 import HeightSelectionScreen from './onboarding/height';
 import WeightSelectionScreen from './onboarding/weight';
 import ActivitySelectionScreen from './onboarding/activity';
+import { API_ENDPOINTS } from './config/api';
+import { storage } from './utils/storage';
 import LoginScreen from './screens/login';
 import SignUpScreen from './screens/signup';
 import ForgotPasswordScreen from './screens/forgotPassword';
@@ -85,6 +87,23 @@ type UserProfile = {
   gender: string;
 };
 
+const toTitle = (value?: string) => value ? value.charAt(0).toUpperCase() + value.slice(1) : '';
+const toTitleCase = (value?: string) =>
+  value
+    ? value
+        .split(' ')
+        .map((part) => (part ? part[0].toUpperCase() + part.slice(1).toLowerCase() : ''))
+        .join(' ')
+    : '';
+
+const mapUserToProfile = (user: any): UserProfile => ({
+  name: user?.username || user?.name || 'User',
+  weight: user?.weight ? `${user.weight} kg` : '--',
+  height: user?.height ? `${user.height} cm` : '--',
+  age: user?.age ? `${user.age}` : '--',
+  gender: user?.gender ? toTitle(user.gender) : '--',
+});
+
 const BODY_PARTS: BodyPart[] = [
   'Chest',
   'Back',
@@ -95,6 +114,18 @@ const BODY_PARTS: BodyPart[] = [
   'Glutes',
   'Full Body',
 ];
+
+const mapApiBodyPartToApp = (value?: string): BodyPart => {
+  if (!value) return 'Full Body';
+  const title = toTitleCase(value);
+  const match = BODY_PARTS.find((bp) => bp.toLowerCase() === title.toLowerCase());
+  return match || 'Full Body';
+};
+
+const mapApiExerciseNameToApp = (value?: string) => {
+  if (!value) return 'Exercise';
+  return toTitleCase(value);
+};
 
 const EXERCISE_LIBRARY: Array<{ name: string; bodyPart: BodyPart }> = [
   { name: 'Barbell Bench Press', bodyPart: 'Chest' },
@@ -227,12 +258,90 @@ const EXERCISE_LIBRARY: Array<{ name: string; bodyPart: BodyPart }> = [
   { name: 'Squat Clean', bodyPart: 'Full Body' },
 ];
 
+const buildExercisesFromActivity = (activity: any[]): Exercise[] => {
+  const mapped: Exercise[] = [];
+  (activity || []).forEach((session) => {
+    const sessionDate = session?.date ? new Date(session.date) : new Date();
+    (session?.exercises || []).forEach((entry: any, idx: number) => {
+      const bodyPart = mapApiBodyPartToApp(entry?.excerciseId?.bodyPart || entry?.bodyPart);
+      const name = mapApiExerciseNameToApp(entry?.excerciseId?.excerciseName || entry?.exerciseName);
+      const setCount = Number(entry?.sets) || 0;
+      const reps = Number(entry?.reps) || 0;
+      const weight = Number(entry?.weight) || 0;
+      const timestamp = new Date(entry?.date || sessionDate).getTime();
+
+      const sets: SetItem[] = Array.from({ length: Math.max(setCount, 1) }).map((_, setIdx) => ({
+        id: `${entry?._id || 'exercise'}-${idx}-set-${setIdx}`,
+        reps,
+        weight,
+      }));
+
+      mapped.push({
+        id: entry?._id || `${timestamp}-${Math.random().toString(36).slice(2, 8)}`,
+        name,
+        bodyPart,
+        sets,
+        timestamp,
+      });
+    });
+  });
+
+  return mapped.sort((a, b) => b.timestamp - a.timestamp);
+};
+
 type AppStage = 'splash' | 'start' | 'login' | 'signup' | 'forgot-password' | 'otp-verification' | 'verify-code' | 'new-password' | 'password-reset-success' | 'onboarding' | 'main';
 
 function App() {
   const isDarkMode = useColorScheme() === 'dark';
   const [stage, setStage] = useState<AppStage>('splash');
   const [onboardingStep, setOnboardingStep] = useState(0);
+  const [onboardingData, setOnboardingData] = useState<{
+    gender?: string;
+    age?: number;
+    height?: number; // in cm
+    weight?: number; // in kg
+    activity?: string;
+  }>({});
+
+  const isProfileComplete = (user: any) => {
+    if (!user) return false;
+    const hasAge = user.age !== undefined && user.age !== null;
+    const hasHeight = user.height !== undefined && user.height !== null;
+    const hasWeight = user.weight !== undefined && user.weight !== null;
+    return Boolean(user.gender && hasAge && hasHeight && hasWeight && user.activity);
+  };
+
+  // Decide where to send the user when the app launches,
+  // based on any auth data we still have on disk.
+  const bootstrapFromStorage = useCallback(async () => {
+    try {
+      const accessToken = await storage.getAccessToken();
+
+      // No token at all → show marketing / auth start screen
+      if (!accessToken) {
+        setStage('start');
+        return;
+      }
+
+      // We have a token, try to restore the user profile
+      const storedUser = await storage.getUserData();
+
+      if (isProfileComplete(storedUser)) {
+        // Fully onboarded user → straight into the main app
+        setStage('main');
+        return;
+      }
+
+      // Logged‑in but incomplete profile → resume onboarding
+      setStage('onboarding');
+      setOnboardingStep(0);
+      setOnboardingData({});
+    } catch (error) {
+      console.error('Failed to bootstrap app from storage', error);
+      // Fall back to auth start screen if something goes wrong
+      setStage('start');
+    }
+  }, []);
 
   useEffect(() => {
     if (stage !== 'splash') return;
@@ -240,10 +349,83 @@ function App() {
     return () => clearTimeout(timer);
   }, [stage]);
 
+  const handleOnboardingDataChange = (step: number, data: any) => {
+    setOnboardingData((prev) => {
+      const updated = { ...prev, ...data };
+      return updated;
+    });
+  };
+
+  const saveOnboardingData = async () => {
+    try {
+      const accessToken = await storage.getAccessToken();
+      if (!accessToken) {
+        console.error('No access token found');
+        setStage('main');
+        return;
+      }
+
+      // Prepare data for backend
+      const profileData: any = {};
+      if (onboardingData.gender && onboardingData.gender !== 'prefer-not-to-say') {
+        profileData.gender = onboardingData.gender;
+      }
+      if (onboardingData.age) {
+        profileData.age = onboardingData.age;
+      }
+      if (onboardingData.height) {
+        profileData.height = onboardingData.height; // Already in cm
+      }
+      if (onboardingData.weight) {
+        profileData.weight = onboardingData.weight; // Already in kg
+      }
+      if (onboardingData.activity) {
+        profileData.activity = onboardingData.activity;
+      }
+
+      if (Object.keys(profileData).length === 0) {
+        console.log('No onboarding data to save');
+        setStage('main');
+        return;
+      }
+
+      const response = await fetch(API_ENDPOINTS.UPDATE_PROFILE, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${accessToken}`,
+        },
+        body: JSON.stringify(profileData),
+      });
+
+      const result = await response.json().catch(() => ({}));
+
+      if (!response.ok) {
+        console.error('Failed to save onboarding data:', result);
+        // Still proceed to main screen even if save fails
+      } else {
+        console.log('Onboarding data saved successfully:', result);
+        // Update stored user data if returned
+        if (result?.data) {
+          await storage.setUserData(result.data);
+        }
+      }
+    } catch (error) {
+      console.error('Error saving onboarding data:', error);
+      // Still proceed to main screen even if save fails
+    } finally {
+      setStage('main');
+    }
+  };
+
   const goNext = () => {
     setOnboardingStep((prev) => {
       if (prev < 4) {
         return prev + 1;
+      } else if (prev === 4) {
+        // Last step - save data and go to main
+        saveOnboardingData();
+        return prev;
       }
       setStage('main');
       return prev;
@@ -261,28 +443,97 @@ function App() {
   const renderOnboarding = () => {
     switch (onboardingStep) {
       case 0:
-        return <GenderSelectionScreen onNext={goNext} onBack={goBackFromGender} />;
+        return <GenderSelectionScreen 
+          onNext={goNext} 
+          onBack={goBackFromGender}
+          onDataChange={(data) => handleOnboardingDataChange(0, data)}
+        />;
       case 1:
-        return <AgeSelectionScreen onNext={goNext} onBack={goBack} />;
+        return <AgeSelectionScreen 
+          onNext={goNext} 
+          onBack={goBack}
+          onDataChange={(data) => handleOnboardingDataChange(1, data)}
+        />;
       case 2:
-        return <HeightSelectionScreen onNext={goNext} onBack={goBack} />;
+        return <HeightSelectionScreen 
+          onNext={goNext} 
+          onBack={goBack}
+          onDataChange={(data) => handleOnboardingDataChange(2, data)}
+        />;
       case 3:
-        return <WeightSelectionScreen onNext={goNext} onBack={goBack} />;
+        return <WeightSelectionScreen 
+          onNext={goNext} 
+          onBack={goBack}
+          onDataChange={(data) => handleOnboardingDataChange(3, data)}
+        />;
       case 4:
-        return <ActivitySelectionScreen onNext={goNext} onBack={goBack} />;
+        return <ActivitySelectionScreen 
+          onNext={goNext} 
+          onBack={goBack}
+          onDataChange={(data) => handleOnboardingDataChange(4, data)}
+        />;
       default:
         return <GenderSelectionScreen onNext={goNext} />;
     }
   };
 
-  const handleAuthComplete = () => {
+  const handleAuthComplete = async (source?: 'login' | 'signup') => {
+    // Returning users who log in should go straight to the app
+    if (source === 'login') {
+      setStage('main');
+      return;
+    }
+
+    // For sign-up, only show onboarding when the profile needs more data
+    try {
+      const user = await storage.getUserData();
+      if (isProfileComplete(user)) {
+        setStage('main');
+        return;
+      }
+    } catch (error) {
+      console.error('Failed to read user profile from storage', error);
+    }
+
+    // Fallback to onboarding when profile is incomplete or unreadable
     setStage('onboarding');
     setOnboardingStep(0);
+    setOnboardingData({}); // Reset onboarding data
   };
+
+  const handleLogout = useCallback(async () => {
+    try {
+      const accessToken = await storage.getAccessToken();
+
+      if (accessToken) {
+        // Best‑effort server‑side logout; ignore network errors here
+        try {
+          await fetch(API_ENDPOINTS.LOGOUT, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+            },
+          });
+        } catch (networkError) {
+          console.warn('Network error while logging out, continuing with local sign‑out', networkError);
+        }
+      }
+
+      // Always clear local auth state so the user is fully signed out
+      await storage.clearAuthData();
+    } catch (error) {
+      console.error('Error during logout', error);
+    } finally {
+      // Return to the login screen explicitly
+      setStage('login');
+    }
+  }, []);
 
   let content: React.ReactNode;
   if (stage === 'splash') {
-    content = <SplashScreen onFinish={() => setStage('start')} />;
+    // When the splash finishes, decide whether to keep the user logged in
+    // based on persisted tokens/profile instead of always forcing login.
+    content = <SplashScreen onFinish={bootstrapFromStorage} />;
   } else if (stage === 'start') {
     content = (
       <StartCarousel
@@ -296,7 +547,7 @@ function App() {
         onNavigateBack={() => setStage('start')}
         onNavigateToSignUp={() => setStage('signup')}
         onNavigateToForgotPassword={() => setStage('forgot-password')}
-        onAuthComplete={handleAuthComplete}
+        onAuthComplete={() => handleAuthComplete('login')}
       />
     );
   } else if (stage === 'forgot-password') {
@@ -338,13 +589,13 @@ function App() {
       <SignUpScreen
         onNavigateBack={() => setStage('start')}
         onNavigateToLogin={() => setStage('login')}
-        onAuthComplete={handleAuthComplete}
+        onAuthComplete={() => handleAuthComplete('signup')}
       />
     );
   } else if (stage === 'onboarding') {
     content = renderOnboarding();
   } else {
-    content = <AppContent onLogout={() => setStage('login')} />;
+    content = <AppContent onLogout={handleLogout} />;
   }
 
   return (
@@ -674,7 +925,7 @@ function AddExerciseSheet({
   const [selectedExercise, setSelectedExercise] = useState('');
   const [sets, setSets] = useState('3');
   const [reps, setReps] = useState('10');
-  const [weight, setWeight] = useState('0');
+  const [weight, setWeight] = useState('');
   const [bodyPartPickerOpen, setBodyPartPickerOpen] = useState(false);
   const [exercisePickerOpen, setExercisePickerOpen] = useState(false);
   const [currentTime, setCurrentTime] = useState(new Date());
@@ -860,97 +1111,6 @@ function AddExerciseSheet({
     </Modal >
   );
 }
-
-function MuscleSkeleton({
-  activeBodyParts,
-  theme,
-}: {
-  activeBodyParts: BodyPart[];
-  theme: typeof lightTheme;
-}) {
-  const isActive = (part: BodyPart) => activeBodyParts.includes(part) || activeBodyParts.includes('Full Body');
-  const activeColor = theme.accent;
-  const inactiveColor = theme.bg === '#000000' ? '#333333' : '#E5E5EA';
-
-  // Helper to get color
-  const getColor = (part: BodyPart) => isActive(part) ? activeColor : inactiveColor;
-
-  return (
-    <View style={{ flexDirection: 'row', justifyContent: 'center', gap: 40, marginVertical: 24 }}>
-      {/* Front View */}
-      <View style={{ alignItems: 'center' }}>
-        <Text style={{ color: theme.textSecondary, fontSize: 10, marginBottom: 8, fontWeight: '600', letterSpacing: 1 }}>FRONT</Text>
-        <Svg width={120} height={240} viewBox="0 0 200 400">
-          <Path d="M100 20 Q115 20 115 35 Q115 50 100 55 Q85 50 85 35 Q85 20 100 20 Z" fill={inactiveColor} />
-          <Path d="M88 52 Q75 65 60 70 L140 70 Q125 65 112 52 Z" fill={getColor('Shoulders')} />
-
-          <Path d="M60 70 Q45 70 40 85 Q35 100 42 115 L60 95 Z" fill={getColor('Shoulders')} />
-          <Path d="M140 70 Q155 70 160 85 Q165 100 158 115 L140 95 Z" fill={getColor('Shoulders')} />
-
-          <Path d="M100 70 L60 70 Q55 100 80 105 Q95 105 100 95 Z" fill={getColor('Chest')} />
-          <Path d="M100 70 L140 70 Q145 100 120 105 Q105 105 100 95 Z" fill={getColor('Chest')} />
-          <Line x1="100" y1="70" x2="100" y2="95" stroke={theme.bg} strokeWidth="1" />
-
-          <Path d="M42 115 Q38 130 45 140 L60 135 Q65 120 60 95 Z" fill={getColor('Arms')} />
-          <Path d="M158 115 Q162 130 155 140 L140 135 Q135 120 140 95 Z" fill={getColor('Arms')} />
-
-          <Path d="M45 140 Q35 160 38 180 L52 180 Q58 160 60 135 Z" fill={getColor('Arms')} />
-          <Path d="M155 140 Q165 160 162 180 L148 180 Q142 160 140 135 Z" fill={getColor('Arms')} />
-
-          <Path d="M80 105 L120 105 L115 155 L85 155 Z" fill={getColor('Core')} />
-          <Line x1="80" y1="120" x2="120" y2="120" stroke={theme.bg} strokeWidth="1" opacity={0.3} />
-          <Line x1="82" y1="135" x2="118" y2="135" stroke={theme.bg} strokeWidth="1" opacity={0.3} />
-          <Line x1="100" y1="105" x2="100" y2="155" stroke={theme.bg} strokeWidth="1" opacity={0.3} />
-
-          <Path d="M60 95 Q55 125 65 145 L85 155 L80 105 Z" fill={getColor('Core')} />
-          <Path d="M140 95 Q145 125 135 145 L115 155 L120 105 Z" fill={getColor('Core')} />
-
-          <Path d="M65 155 Q50 190 55 235 Q75 245 95 235 L98 160 Z" fill={getColor('Legs')} />
-          <Path d="M135 155 Q150 190 145 235 Q125 245 105 235 L102 160 Z" fill={getColor('Legs')} />
-          <Line x1="75" y1="180" x2="75" y2="220" stroke={theme.bg} strokeWidth="1" opacity={0.2} />
-          <Line x1="125" y1="180" x2="125" y2="220" stroke={theme.bg} strokeWidth="1" opacity={0.2} />
-
-          <Path d="M55 235 Q45 265 50 295 L85 295 Q90 265 95 235 Z" fill={getColor('Legs')} />
-          <Path d="M145 235 Q155 265 150 295 L115 295 Q110 265 105 235 Z" fill={getColor('Legs')} />
-        </Svg>
-      </View>
-
-      {/* Back View */}
-      <View style={{ alignItems: 'center' }}>
-        <Text style={{ color: theme.textSecondary, fontSize: 10, marginBottom: 8, fontWeight: '600', letterSpacing: 1 }}>BACK</Text>
-        <Svg width={120} height={240} viewBox="0 0 200 400">
-          <Path d="M100 20 Q115 20 115 35 Q115 50 100 55 Q85 50 85 35 Q85 20 100 20 Z" fill={inactiveColor} />
-
-          <Path d="M88 52 L112 52 L100 110 Z" fill={getColor('Back')} />
-          <Path d="M88 52 L60 70 L100 85 Z" fill={getColor('Back')} />
-          <Path d="M112 52 L140 70 L100 85 Z" fill={getColor('Back')} />
-
-          <Path d="M60 70 Q45 70 40 85 Q35 100 42 115 L60 95 Z" fill={getColor('Shoulders')} />
-          <Path d="M140 70 Q155 70 160 85 Q165 100 158 115 L140 95 Z" fill={getColor('Shoulders')} />
-
-          <Path d="M60 95 L100 145 L140 95 L130 130 L100 155 L70 130 Z" fill={getColor('Back')} />
-
-          <Path d="M42 115 Q38 130 45 140 L60 135 Q65 120 60 95 Z" fill={getColor('Arms')} />
-          <Path d="M158 115 Q162 130 155 140 L140 135 Q135 120 140 95 Z" fill={getColor('Arms')} />
-
-          <Path d="M45 140 Q35 160 38 180 L52 180 Q58 160 60 135 Z" fill={getColor('Arms')} />
-          <Path d="M155 140 Q165 160 162 180 L148 180 Q142 160 140 135 Z" fill={getColor('Arms')} />
-
-          <Path d="M85 145 L115 145 L110 160 L90 160 Z" fill={getColor('Back')} />
-
-          <Path d="M65 160 Q60 180 70 195 Q95 205 100 195 Q105 205 130 195 Q140 180 135 160 Z" fill={getColor('Glutes')} />
-          <Line x1="100" y1="160" x2="100" y2="195" stroke={theme.bg} strokeWidth="1" />
-
-          <Path d="M70 195 Q60 215 65 245 L90 245 Q95 215 95 195 Z" fill={getColor('Legs')} />
-          <Path d="M130 195 Q140 215 135 245 L110 245 Q105 215 105 195 Z" fill={getColor('Legs')} />
-
-          <Path d="M65 245 Q55 265 60 295 L85 295 Q90 265 90 245 Z" fill={getColor('Legs')} />
-          <Path d="M135 245 Q145 265 140 295 L115 295 Q110 265 110 245 Z" fill={getColor('Legs')} />
-        </Svg>
-      </View>
-    </View>
-  );
-}
 function AppContent({ onLogout }: { onLogout: () => void }) {
   const isDarkMode = useColorScheme() === 'dark';
   const theme = useMemo(() => (isDarkMode ? darkTheme : lightTheme), [isDarkMode]);
@@ -992,16 +1152,107 @@ function AppContent({ onLogout }: { onLogout: () => void }) {
   const [helpSupportVisible, setHelpSupportVisible] = useState(false);
   const [rankVisible, setRankVisible] = useState(false);
   const [workoutLogVisible, setWorkoutLogVisible] = useState(false);
-  const [userProfile, setUserProfile] = useState<UserProfile>({
-    name: 'Alex Johnson',
-    weight: '75 kg',
-    height: '180 cm',
-    age: '28',
-    gender: 'Male',
-  });
+  const [userProfile, setUserProfile] = useState<UserProfile>(mapUserToProfile(null));
   const [selectedDate, setSelectedDate] = useState(new Date());
   const [currentMonth, setCurrentMonth] = useState(new Date());
   const [expandedExerciseId, setExpandedExerciseId] = useState<string | null>(null);
+  const fetchWorkoutActivity = useCallback(async () => {
+    const token = await storage.getAccessToken();
+    if (!token) return;
+
+    try {
+      const resp = await fetch(API_ENDPOINTS.WORKOUT_ACTIVITY, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const result = await resp.json().catch(() => ({}));
+      if (resp.ok && Array.isArray(result?.data)) {
+        setExercises(buildExercisesFromActivity(result.data));
+      } else {
+        console.warn('Failed to load workout activity', result);
+      }
+    } catch (error) {
+      console.error('Error loading workout activity', error);
+    }
+  }, []);
+
+  const persistExerciseToApi = useCallback(
+    async (data: { name: string; bodyPart: BodyPart; sets: number; reps: number; weight: number; timestamp: number }) => {
+      const token = await storage.getAccessToken();
+      if (!token) return;
+
+      const isLibraryExercise = EXERCISE_LIBRARY.some(
+        (e) => e.name.toLowerCase() === data.name.trim().toLowerCase()
+      );
+
+      const payload = {
+        bodyPart: data.bodyPart.toLowerCase(),
+        exerciseName: data.name,
+        sets: data.sets,
+        reps: data.reps,
+        weight: data.weight,
+        date: new Date(data.timestamp).toISOString(),
+        isCustom: !isLibraryExercise,
+      };
+
+      try {
+        const resp = await fetch(API_ENDPOINTS.WORKOUT_LOG, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify(payload),
+        });
+
+        if (!resp.ok) {
+          const errorBody = await resp.json().catch(() => ({}));
+          console.warn('Failed to sync workout log', errorBody);
+          return;
+        }
+
+        // Refresh activity to align local state with backend data
+        await fetchWorkoutActivity();
+      } catch (error) {
+        console.error('Error syncing workout log', error);
+      }
+    },
+    [fetchWorkoutActivity]
+  );
+
+  useEffect(() => {
+    let mounted = true;
+    const loadProfile = async () => {
+      try {
+        const cachedUser = await storage.getUserData();
+        if (cachedUser && mounted) {
+          setUserProfile(mapUserToProfile(cachedUser));
+        }
+
+        const token = await storage.getAccessToken();
+        if (!token) return;
+
+        const resp = await fetch(API_ENDPOINTS.GET_CURRENT_USER, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        const result = await resp.json().catch(() => ({}));
+        if (resp.ok && result?.data?.user && mounted) {
+          setUserProfile(mapUserToProfile(result.data.user));
+          await storage.setUserData(result.data.user);
+        }
+      } catch (error) {
+        console.error('Failed to load user profile', error);
+      }
+    };
+
+    loadProfile();
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    fetchWorkoutActivity();
+  }, [fetchWorkoutActivity]);
 
   const handleAddExercise = (data: { name: string; bodyPart: BodyPart; sets: number; reps: number; weight: number; timestamp: number }) => {
     const newSets: SetItem[] = Array.from({ length: data.sets }).map(() => ({
@@ -1018,6 +1269,8 @@ function AppContent({ onLogout }: { onLogout: () => void }) {
       timestamp: data.timestamp,
     };
     setExercises(prev => [newExercise, ...prev]);
+    // Fire-and-forget sync to backend; UI remains responsive
+    persistExerciseToApi(data);
   };
 
   const { totalVolume, totalSets, totalReps } = useMemo(() => {
@@ -1082,6 +1335,48 @@ function AppContent({ onLogout }: { onLogout: () => void }) {
     const rangeEnd = days[6]?.end ?? 0;
     return { days, max, ticks, step, rangeStart, rangeEnd };
   }, [exercises]);
+
+  // Consecutive-day streak based on days where the user logged
+  // at least one exercise (either from backend history or just added locally).
+  const streak = useMemo(() => {
+    if (!exercises.length) return 0;
+
+    const dayKey = (ts: number) => {
+      const d = new Date(ts);
+      d.setHours(0, 0, 0, 0);
+      return d.getTime();
+    };
+
+    const daysWithWorkouts = new Set<number>();
+    for (const e of exercises) {
+      daysWithWorkouts.add(dayKey(e.timestamp));
+    }
+
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+
+    let count = 0;
+    const cursor = new Date(today);
+    // Walk backwards from today while each day has at least one workout.
+    while (true) {
+      if (!daysWithWorkouts.has(cursor.getTime())) break;
+      count += 1;
+      cursor.setDate(cursor.getDate() - 1);
+      cursor.setHours(0, 0, 0, 0);
+    }
+
+    return count;
+  }, [exercises]);
+
+  // Simple, readable rank tiers based on streak length.
+  const rankLabel = useMemo(() => {
+    if (streak >= 30) return '#IronLegend';
+    if (streak >= 14) return '#BeastMode';
+    if (streak >= 7) return '#GymShark';
+    if (streak >= 3) return '#OnTrack';
+    if (streak >= 1) return '#GettingStarted';
+    return '#NewHere';
+  }, [streak]);
 
   const muscleBreakdown = useMemo(() => {
     const counts = new Map<BodyPart, number>();
@@ -1150,9 +1445,35 @@ function AppContent({ onLogout }: { onLogout: () => void }) {
     setExerciseName('');
   };
 
-  const deleteExercise = (id: string) => {
-    setExercises(prev => prev.filter(e => e.id !== id));
-  };
+  const deleteExercise = useCallback(
+    async (id: string) => {
+      // Optimistically update UI
+      setExercises(prev => prev.filter(e => e.id !== id));
+
+      try {
+        const token = await storage.getAccessToken();
+        if (!token) return;
+
+        const resp = await fetch(`${API_ENDPOINTS.WORKOUT_LOG}/${id}`, {
+          method: 'DELETE',
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        });
+
+        if (!resp.ok) {
+          const errorBody = await resp.json().catch(() => ({}));
+          console.warn('Failed to delete workout entry', errorBody);
+        }
+      } catch (error) {
+        console.error('Error deleting workout entry', error);
+      } finally {
+        // Refresh from backend so local state stays in sync
+        fetchWorkoutActivity();
+      }
+    },
+    [fetchWorkoutActivity]
+  );
 
   const addSet = (exerciseId: string, reps: number, weight: number) => {
     if (!Number.isFinite(reps) || reps <= 0) return;
@@ -1235,7 +1556,12 @@ function AppContent({ onLogout }: { onLogout: () => void }) {
     // Calculate today's stats
     const todayStats = todayExercises.reduce((acc, e) => {
       const setsCount = e.sets.length;
-      const volume = e.sets.reduce((sum, s) => sum + (s.reps * s.weight), 0);
+      const volume = e.sets.reduce(
+        (sum, s) =>
+          sum +
+          (Number(s.reps) || 0) * (Number(s.weight) || 0),
+        0
+      );
       return {
         exercises: acc.exercises + 1,
         sets: acc.sets + setsCount,
@@ -1267,14 +1593,6 @@ function AppContent({ onLogout }: { onLogout: () => void }) {
           <Text style={[styles.dateText, { color: theme.text }]}>{dateStr}</Text>
         </View>
         <Text style={[styles.subtitle, { color: theme.muted }]}>Your workout summary for today.</Text>
-
-        {/* Muscle Skeleton */}
-        {todayExercises.length > 0 && (
-          <MuscleSkeleton
-            activeBodyParts={Array.from(new Set(todayExercises.map(e => e.bodyPart)))}
-            theme={theme}
-          />
-        )}
 
         {/* Stats Summary */}
         {todayExercises.length > 0 && (
@@ -1714,6 +2032,8 @@ function AppContent({ onLogout }: { onLogout: () => void }) {
         onNavigateToSettings={() => setSettingsScreenVisible(true)}
         onNavigateToRank={() => setRankVisible(true)}
         profile={userProfile}
+        streak={streak}
+        rankLabel={rankLabel}
         onLogout={onLogout}
       />
 
@@ -3766,6 +4086,8 @@ function ProfileMenuDrawer({
   onNavigateToSettings,
   onNavigateToRank,
   profile,
+  streak,
+  rankLabel,
   onLogout,
 }: {
   visible: boolean;
@@ -3776,6 +4098,8 @@ function ProfileMenuDrawer({
   onNavigateToSettings: () => void;
   onNavigateToRank: () => void;
   profile: UserProfile;
+  streak: number;
+  rankLabel: string;
   onLogout: () => void;
 }) {
   const { width: screenWidth } = useWindowDimensions();
@@ -3842,7 +4166,9 @@ function ProfileMenuDrawer({
               <FlameIcon color="#FF9500" />
               <Text style={[styles.drawerStatLabel, { color: theme.textSecondary }]}>Streak</Text>
             </View>
-            <Text style={[styles.drawerStatValue, { color: theme.text }]}>15 days</Text>
+            <Text style={[styles.drawerStatValue, { color: theme.text }]}>
+              {streak} {streak === 1 ? 'day' : 'days'}
+            </Text>
           </View>
 
           <Pressable
@@ -3856,7 +4182,7 @@ function ProfileMenuDrawer({
               <TrophyIcon color="#FFD60A" />
               <Text style={[styles.drawerStatLabel, { color: theme.textSecondary }]}>Rank</Text>
             </View>
-            <Text style={[styles.drawerStatValue, { color: theme.text }]}>#GymShark</Text>
+            <Text style={[styles.drawerStatValue, { color: theme.text }]}>{rankLabel}</Text>
           </Pressable>
 
           {/* Divider */}
