@@ -4,6 +4,7 @@ const STORAGE_KEYS = {
   ACCESS_TOKEN: 'accessToken',
   REFRESH_TOKEN: 'refreshToken',
   USER_DATA: 'userData',
+  ONBOARDING_COMPLETED: 'onboardingCompleted',
 };
 
 export const storage = {
@@ -34,12 +35,23 @@ export const storage = {
     return data ? JSON.parse(data) : null;
   },
 
+  // Onboarding completion tracking
+  async setOnboardingCompleted(completed: boolean): Promise<void> {
+    await AsyncStorage.setItem(STORAGE_KEYS.ONBOARDING_COMPLETED, completed ? 'true' : 'false');
+  },
+
+  async getOnboardingCompleted(): Promise<boolean> {
+    const value = await AsyncStorage.getItem(STORAGE_KEYS.ONBOARDING_COMPLETED);
+    return value === 'true';
+  },
+
   // Clear all auth data
   async clearAuthData(): Promise<void> {
     await AsyncStorage.multiRemove([
       STORAGE_KEYS.ACCESS_TOKEN,
       STORAGE_KEYS.REFRESH_TOKEN,
       STORAGE_KEYS.USER_DATA,
+      STORAGE_KEYS.ONBOARDING_COMPLETED,
     ]);
   },
 };

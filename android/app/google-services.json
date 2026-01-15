@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "16930047496",
+    "project_id": "logger-140d2",
+    "storage_bucket": "logger-140d2.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:16930047496:android:c33e9d6a1c10743e6733bd",
+        "android_client_info": {
+          "package_name": "com.loggerapp"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCmgZzj_TvWMnmDvtqNebr7MEvlKvee9QM"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

@@ -1,16 +1,99 @@
-import React, { useState } from 'react';
-import { StatusBar, StyleSheet, Text, View, TextInput, TouchableOpacity, Pressable } from 'react-native';
+import React, { useState, useEffect } from 'react';
+import { StatusBar, StyleSheet, Text, View, TextInput, TouchableOpacity, Pressable, Alert } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import Svg, { Path, Circle, Line } from 'react-native-svg';
+import { API_ENDPOINTS } from '../config/api';
+import { apiRequest } from '../utils/api';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 
 type NewPasswordScreenProps = {
     onNavigateBack?: () => void;
     onNavigateToSuccess?: () => void;
 };
 
+const RESET_EMAIL_KEY = '@reset_password_email';
+
 export default function NewPasswordScreen({ onNavigateBack, onNavigateToSuccess }: NewPasswordScreenProps) {
     const [showNewPassword, setShowNewPassword] = useState(false);
     const [showConfirmPassword, setShowConfirmPassword] = useState(false);
+    const [newPassword, setNewPassword] = useState('');
+    const [confirmPassword, setConfirmPassword] = useState('');
+    const [loading, setLoading] = useState(false);
+    const [error, setError] = useState('');
+    const [email, setEmail] = useState('');
+
+    useEffect(() => {
+        // Get stored email when component mounts
+        AsyncStorage.getItem(RESET_EMAIL_KEY).then((storedEmail) => {
+            if (storedEmail) {
+                setEmail(storedEmail);
+            }
+        });
+    }, []);
+
+    const handleResetPassword = async () => {
+        setError('');
+
+        // Check if OTP was verified
+        const otpVerified = await AsyncStorage.getItem('@reset_password_verified');
+        if (otpVerified !== 'true') {
+            setError('Please verify your OTP first before resetting password.');
+            return;
+        }
+
+        if (!newPassword.trim()) {
+            setError('Please enter a new password');
+            return;
+        }
+
+        if (newPassword.length < 8) {
+            setError('Password must be at least 8 characters long');
+            return;
+        }
+
+        if (newPassword !== confirmPassword) {
+            setError('Passwords do not match');
+            return;
+        }
+
+        if (!email) {
+            setError('Email not found. Please start the password reset process again.');
+            return;
+        }
+
+        setLoading(true);
+
+        try {
+            const response = await apiRequest(API_ENDPOINTS.CHANGE_PASSWORD, {
+                method: 'POST',
+                body: JSON.stringify({
+                    email: email,
+                    newPassword: newPassword,
+                }),
+            });
+
+            const result = await response.json().catch(() => ({}));
+
+            if (!response.ok) {
+                setError(result?.message || result?.error || 'Failed to reset password. Please try again.');
+                setLoading(false);
+                return;
+            }
+
+            // Clear stored data
+            await AsyncStorage.multiRemove([RESET_EMAIL_KEY, '@reset_password_otp', '@reset_password_verified']);
+
+            // Success - navigate to success screen
+            if (onNavigateToSuccess) {
+                onNavigateToSuccess();
+            }
+        } catch (error: any) {
+            console.error('Error resetting password:', error);
+            setError(error?.message || 'An error occurred. Please try again.');
+        } finally {
+            setLoading(false);
+        }
+    };
 
     return (
         <>
@@ -38,6 +121,12 @@ export default function NewPasswordScreen({ onNavigateBack, onNavigateToSuccess 
                                 placeholderTextColor="#9CA3AF"
                                 secureTextEntry={!showNewPassword}
                                 autoCapitalize="none"
+                                value={newPassword}
+                                onChangeText={(text) => {
+                                    setNewPassword(text);
+                                    setError('');
+                                }}
+                                editable={!loading}
                             />
                             <Pressable
                                 style={styles.eyeIcon}
@@ -70,6 +159,12 @@ export default function NewPasswordScreen({ onNavigateBack, onNavigateToSuccess 
                                 placeholderTextColor="#9CA3AF"
                                 secureTextEntry={!showConfirmPassword}
                                 autoCapitalize="none"
+                                value={confirmPassword}
+                                onChangeText={(text) => {
+                                    setConfirmPassword(text);
+                                    setError('');
+                                }}
+                                editable={!loading}
                             />
                             <Pressable
                                 style={styles.eyeIcon}
@@ -92,6 +187,13 @@ export default function NewPasswordScreen({ onNavigateBack, onNavigateToSuccess 
                         </View>
                     </View>
 
+                    {/* Error Message */}
+                    {error ? (
+                        <View style={styles.errorContainer}>
+                            <Text style={styles.errorText}>{error}</Text>
+                        </View>
+                    ) : null}
+
                     {/* Password Requirement Text */}
                     <Text style={styles.requirementText}>Password must be at least 8 characters.</Text>
                 </View>
@@ -99,10 +201,13 @@ export default function NewPasswordScreen({ onNavigateBack, onNavigateToSuccess 
             {/* Reset Password Button - Fixed at bottom */}
             <SafeAreaView edges={['bottom']} style={styles.buttonContainer}>
                 <TouchableOpacity 
-                    style={styles.resetButton}
-                    onPress={() => onNavigateToSuccess && onNavigateToSuccess()}
+                    style={[styles.resetButton, loading && styles.resetButtonDisabled]}
+                    onPress={handleResetPassword}
+                    disabled={loading}
                 >
-                    <Text style={styles.resetButtonText}>Reset Password</Text>
+                    <Text style={styles.resetButtonText}>
+                        {loading ? 'Resetting Password...' : 'Reset Password'}
+                    </Text>
                 </TouchableOpacity>
             </SafeAreaView>
         </>
@@ -175,10 +280,23 @@ const styles = StyleSheet.create({
         alignItems: 'center',
         width: '100%',
     },
+    resetButtonDisabled: {
+        opacity: 0.6,
+    },
     resetButtonText: {
         color: '#fff',
         fontSize: 16,
         fontWeight: 'bold',
+    },
+    errorContainer: {
+        backgroundColor: '#fee2e2',
+        borderRadius: 12,
+        padding: 12,
+        marginBottom: 20,
+    },
+    errorText: {
+        color: '#dc2626',
+        fontSize: 14,
     },
 });
 

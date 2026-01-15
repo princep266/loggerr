@@ -4,6 +4,8 @@ import { useState } from 'react';
 import Svg, { Path, Circle, Line } from 'react-native-svg';
 import { API_ENDPOINTS } from '../config/api';
 import { storage } from '../utils/storage';
+import { apiRequest } from '../utils/api';
+import { signInWithGoogle } from '../utils/googleSignIn';
 
 type SignUpScreenProps = {
     onNavigateBack?: () => void;
@@ -24,6 +26,7 @@ export default function SignUpScreen({ onNavigateBack, onNavigateToLogin, onAuth
     const [statusText, setStatusText] = useState('');
     const [isSending, setIsSending] = useState(false);
     const [isVerifying, setIsVerifying] = useState(false);
+    const [isGoogleLoading, setIsGoogleLoading] = useState(false);
     const EMAIL_OTP_API_KEY = '96f4330c-17da-48c5-a5e6-ef46cee5dd99';
     const EMAIL_OTP_API_SECRET = 'd4tso5lvrvjs73kpte40.abqXmkL6gtctjt9XNdQzRi';
     const MOJOAUTH_SEND_OTP_URL = 'https://api.mojoauth.com/users/emailotp';
@@ -169,11 +172,8 @@ export default function SignUpScreen({ onNavigateBack, onNavigateToLogin, onAuth
 
             // Step 2: OTP verified, now register user with backend
             setStatusText('OTP verified! Creating your account...');
-            const registerResp = await fetch(API_ENDPOINTS.REGISTER, {
+            const registerResp = await apiRequest(API_ENDPOINTS.REGISTER, {
                 method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                },
                 body: JSON.stringify({
                     username: username.trim(),
                     email: email.trim(),
@@ -221,6 +221,93 @@ export default function SignUpScreen({ onNavigateBack, onNavigateToLogin, onAuth
             setStatusText(errorMessage);
         } finally {
             setIsVerifying(false);
+        }
+    };
+
+    const handleGoogleSignUp = async () => {
+        setIsGoogleLoading(true);
+        setStatusText('Signing up with Google...');
+
+        try {
+            // Sign in with Google
+            const googleResult = await signInWithGoogle();
+
+            if (!googleResult.success) {
+                setStatusText(googleResult.error || 'Google Sign-Up failed. Please try again.');
+                return;
+            }
+
+            if (!googleResult.user) {
+                setStatusText('Failed to get user information from Google.');
+                return;
+            }
+
+            // Send Google user info to backend
+            const googleSignInData = {
+                googleId: googleResult.user.id,
+                email: googleResult.user.email,
+                name: googleResult.user.name || '',
+                photo: googleResult.user.photo || '',
+            };
+
+            const response = await apiRequest(API_ENDPOINTS.GOOGLE_SIGNIN, {
+                method: 'POST',
+                body: JSON.stringify(googleSignInData),
+            });
+
+            // Try to parse JSON response
+            let data;
+            try {
+                const text = await response.text();
+                data = text ? JSON.parse(text) : {};
+            } catch (parseError) {
+                console.error('Failed to parse response:', parseError);
+                data = {};
+            }
+
+            if (!response.ok) {
+                let errorMsg = 'Google Sign-Up failed. Please try again.';
+                
+                if (data?.message) {
+                    errorMsg = data.message;
+                } else if (data?.error) {
+                    errorMsg = data.error;
+                } else if (response.status === 400) {
+                    errorMsg = 'Invalid request. Please try again.';
+                } else if (response.status === 0 || !response.status) {
+                    errorMsg = 'Network error. Please check your connection and try again.';
+                } else {
+                    errorMsg = `Google Sign-Up failed (Status: ${response.status}). Please try again.`;
+                }
+                
+                throw new Error(errorMsg);
+            }
+
+            // Store tokens and user data
+            if (data?.data?.accessToken) {
+                await storage.setAccessToken(data.data.accessToken);
+                console.log('Access token stored');
+            }
+            if (data?.data?.refreshToken) {
+                await storage.setRefreshToken(data.data.refreshToken);
+                console.log('Refresh token stored');
+            }
+            if (data?.data?.user) {
+                await storage.setUserData(data.data.user);
+                console.log('User data stored');
+            }
+
+            setStatusText('Account created successfully!');
+            // Call onAuthComplete after a short delay to show success message
+            setTimeout(() => {
+                onAuthComplete && onAuthComplete('signup');
+            }, 500);
+        } catch (err: any) {
+            console.error('Google Sign-Up Exception:', err);
+            const errorMessage = err?.message || 'Google Sign-Up failed. Please try again.';
+            setStatusText(errorMessage);
+        } finally {
+            setIsGoogleLoading(false);
         }
     };
 
@@ -390,8 +477,14 @@ export default function SignUpScreen({ onNavigateBack, onNavigateToLogin, onAuth
                 </View>
 
                 {/* Google Sign Up Button (icon removed to avoid extra dependency) */}
-                <TouchableOpacity style={styles.googleButton}>
-                    <Text style={styles.googleButtonText}>Continue with Google</Text>
+                <TouchableOpacity 
+                    style={[styles.googleButton, (isGoogleLoading || isSending || isVerifying) && { opacity: 0.6 }]}
+                    onPress={handleGoogleSignUp}
+                    disabled={isGoogleLoading || isSending || isVerifying}
+                >
+                    <Text style={styles.googleButtonText}>
+                        {isGoogleLoading ? 'Signing up...' : 'Continue with Google'}
+                    </Text>
                 </TouchableOpacity>
 
                 {/* Login Link */}

@@ -3,6 +3,8 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { useState } from 'react';
 import { API_ENDPOINTS } from '../config/api';
 import { storage } from '../utils/storage';
+import { apiRequest } from '../utils/api';
+import { signInWithGoogle } from '../utils/googleSignIn';
 
 type LoginScreenProps = {
     onNavigateBack?: () => void;
@@ -16,6 +18,7 @@ export default function LoginScreen({ onNavigateBack, onNavigateToSignUp, onNavi
     const [password, setPassword] = useState('');
     const [statusText, setStatusText] = useState('');
     const [isLoading, setIsLoading] = useState(false);
+    const [isGoogleLoading, setIsGoogleLoading] = useState(false);
 
     // Email validation helper
     const isValidEmail = (email: string) => {
@@ -49,11 +52,8 @@ export default function LoginScreen({ onNavigateBack, onNavigateToSignUp, onNavi
             console.log('Login attempt:', { email: loginData.email, passwordLength: password.length });
             console.log('Login URL:', API_ENDPOINTS.LOGIN);
 
-            const response = await fetch(API_ENDPOINTS.LOGIN, {
+            const response = await apiRequest(API_ENDPOINTS.LOGIN, {
                 method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                },
                 body: JSON.stringify(loginData),
             });
 
@@ -126,6 +126,93 @@ export default function LoginScreen({ onNavigateBack, onNavigateToSignUp, onNavi
             setStatusText(errorMessage);
         } finally {
             setIsLoading(false);
+        }
+    };
+
+    const handleGoogleSignIn = async () => {
+        setIsGoogleLoading(true);
+        setStatusText('Signing in with Google...');
+
+        try {
+            // Sign in with Google
+            const googleResult = await signInWithGoogle();
+
+            if (!googleResult.success) {
+                setStatusText(googleResult.error || 'Google Sign-In failed. Please try again.');
+                return;
+            }
+
+            if (!googleResult.user) {
+                setStatusText('Failed to get user information from Google.');
+                return;
+            }
+
+            // Send Google user info to backend
+            const googleSignInData = {
+                googleId: googleResult.user.id,
+                email: googleResult.user.email,
+                name: googleResult.user.name || '',
+                photo: googleResult.user.photo || '',
+            };
+
+            const response = await apiRequest(API_ENDPOINTS.GOOGLE_SIGNIN, {
+                method: 'POST',
+                body: JSON.stringify(googleSignInData),
+            });
+
+            // Try to parse JSON response
+            let data;
+            try {
+                const text = await response.text();
+                data = text ? JSON.parse(text) : {};
+            } catch (parseError) {
+                console.error('Failed to parse response:', parseError);
+                data = {};
+            }
+
+            if (!response.ok) {
+                let errorMsg = 'Google Sign-In failed. Please try again.';
+                
+                if (data?.message) {
+                    errorMsg = data.message;
+                } else if (data?.error) {
+                    errorMsg = data.error;
+                } else if (response.status === 400) {
+                    errorMsg = 'Invalid request. Please try again.';
+                } else if (response.status === 0 || !response.status) {
+                    errorMsg = 'Network error. Please check your connection and try again.';
+                } else {
+                    errorMsg = `Google Sign-In failed (Status: ${response.status}). Please try again.`;
+                }
+                
+                throw new Error(errorMsg);
+            }
+
+            // Store tokens and user data
+            if (data?.data?.accessToken) {
+                await storage.setAccessToken(data.data.accessToken);
+                console.log('Access token stored');
+            }
+            if (data?.data?.refreshToken) {
+                await storage.setRefreshToken(data.data.refreshToken);
+                console.log('Refresh token stored');
+            }
+            if (data?.data?.user) {
+                await storage.setUserData(data.data.user);
+                console.log('User data stored');
+            }
+
+            setStatusText('Login successful!');
+            // Call onAuthComplete after a short delay to show success message
+            setTimeout(() => {
+                onAuthComplete && onAuthComplete('login');
+            }, 500);
+        } catch (err: any) {
+            console.error('Google Sign-In Exception:', err);
+            const errorMessage = err?.message || 'Google Sign-In failed. Please try again.';
+            setStatusText(errorMessage);
+        } finally {
+            setIsGoogleLoading(false);
         }
     };
 
@@ -205,8 +292,14 @@ export default function LoginScreen({ onNavigateBack, onNavigateToSignUp, onNavi
                 </View>
 
                 {/* Google Login Button (icon removed to avoid extra dependency) */}
-                <TouchableOpacity style={styles.googleButton}>
-                    <Text style={styles.googleButtonText}>Continue with Google</Text>
+                <TouchableOpacity 
+                    style={[styles.googleButton, isGoogleLoading && { opacity: 0.6 }]}
+                    onPress={handleGoogleSignIn}
+                    disabled={isGoogleLoading || isLoading}
+                >
+                    <Text style={styles.googleButtonText}>
+                        {isGoogleLoading ? 'Signing in...' : 'Continue with Google'}
+                    </Text>
                 </TouchableOpacity>
 
                 {/* Sign Up Link */}

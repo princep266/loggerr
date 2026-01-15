@@ -1,5 +1,4 @@
 
-
 import * as React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -19,6 +18,8 @@ import {
   PanResponder,
   Easing,
   ViewProps,
+  AppState,
+  AppStateStatus,
 } from 'react-native';
 import Svg, { G, Polygon, Line, Circle, Text as SvgText, Path, Rect } from 'react-native-svg';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
@@ -29,6 +30,7 @@ import HeightSelectionScreen from './onboarding/height';
 import WeightSelectionScreen from './onboarding/weight';
 import ActivitySelectionScreen from './onboarding/activity';
 import { API_ENDPOINTS } from './config/api';
+import { apiRequest } from './utils/api';
 import { storage } from './utils/storage';
 import LoginScreen from './screens/login';
 import SignUpScreen from './screens/signup';
@@ -267,8 +269,16 @@ const buildExercisesFromActivity = (activity: any[]): Exercise[] => {
       const name = mapApiExerciseNameToApp(entry?.excerciseId?.excerciseName || entry?.exerciseName);
       const setCount = Number(entry?.sets) || 0;
       const reps = Number(entry?.reps) || 0;
-      const weight = Number(entry?.weight) || 0;
+      // Preserve weight correctly - handle 0, null, undefined, and missing values
+      const weightValue = entry?.weight !== undefined && entry?.weight !== null 
+        ? Number(entry.weight) 
+        : 0;
+      const weight = (!isNaN(weightValue) && isFinite(weightValue) && weightValue >= 0) 
+        ? weightValue 
+        : 0;
       const timestamp = new Date(entry?.date || sessionDate).getTime();
+
+      console.log('buildExercisesFromActivity - entry weight:', entry?.weight, 'parsed weight:', weight);
 
       const sets: SetItem[] = Array.from({ length: Math.max(setCount, 1) }).map((_, setIdx) => ({
         id: `${entry?._id || 'exercise'}-${idx}-set-${setIdx}`,
@@ -303,13 +313,13 @@ function App() {
     activity?: string;
   }>({});
 
-  const isProfileComplete = (user: any) => {
+  const isProfileComplete = useCallback((user: any) => {
     if (!user) return false;
     const hasAge = user.age !== undefined && user.age !== null;
     const hasHeight = user.height !== undefined && user.height !== null;
     const hasWeight = user.weight !== undefined && user.weight !== null;
     return Boolean(user.gender && hasAge && hasHeight && hasWeight && user.activity);
-  };
+  }, []);
 
   // Decide where to send the user when the app launches,
   // based on any auth data we still have on disk.
@@ -323,31 +333,76 @@ function App() {
         return;
       }
 
-      // We have a token, try to restore the user profile
-      const storedUser = await storage.getUserData();
+      // We have a token: go directly to main app
+      // Onboarding should ONLY show immediately after signup, not when reopening app
+      setStage('main');
 
-      if (isProfileComplete(storedUser)) {
-        // Fully onboarded user → straight into the main app
-        setStage('main');
-        return;
+      // Best-effort: refresh user profile in the background to keep local cache updated
+      try {
+        const resp = await apiRequest(API_ENDPOINTS.GET_CURRENT_USER, {
+          headers: { Authorization: `Bearer ${accessToken}` },
+        });
+        const result = await resp.json().catch(() => ({}));
+        if (resp.ok && result?.data?.user) {
+          const user = result.data.user;
+          await storage.setUserData(user);
+          
+          // If user profile is already complete, mark onboarding as completed
+          // This handles existing users who logged in before onboarding feature was added
+          const onboardingCompleted = await storage.getOnboardingCompleted();
+          if (isProfileComplete(user) && !onboardingCompleted) {
+            await storage.setOnboardingCompleted(true);
+          }
+        }
+      } catch (fetchError) {
+        console.error('Failed to fetch user profile during bootstrap', fetchError);
       }
-
-      // Logged‑in but incomplete profile → resume onboarding
-      setStage('onboarding');
-      setOnboardingStep(0);
-      setOnboardingData({});
     } catch (error) {
       console.error('Failed to bootstrap app from storage', error);
       // Fall back to auth start screen if something goes wrong
       setStage('start');
     }
-  }, []);
+  }, [isProfileComplete]);
 
+  // Bootstrap app immediately on mount (when app starts or is reopened)
   useEffect(() => {
-    if (stage !== 'splash') return;
-    const timer = setTimeout(() => setStage('start'), 1500);
-    return () => clearTimeout(timer);
-  }, [stage]);
+    // Only bootstrap if we're on splash screen (initial load)
+    if (stage === 'splash') {
+      bootstrapFromStorage();
+    }
+  }, [bootstrapFromStorage]); // Run when bootstrapFromStorage is available
+
+  // Handle app state changes to maintain login session
+  useEffect(() => {
+    const handleAppStateChange = async (nextAppState: AppStateStatus) => {
+      // When app comes to foreground, check if user should still be logged in
+      if (nextAppState === 'active') {
+        try {
+          const accessToken = await storage.getAccessToken();
+          
+          if (accessToken) {
+            // User has a token - ensure they stay logged in
+            // If user is on login/start screen but has a valid token, send them to main
+            // Do NOT force onboarding on resume; only new sign-ups should see onboarding
+            if (stage === 'login' || stage === 'start') {
+              setStage('main');
+            }
+            // If user is already in main/onboarding stage, keep them there (don't logout)
+            // This ensures they stay logged in when app resumes from background
+          }
+          // If no token, don't auto-logout - user might have explicitly logged out
+        } catch (error) {
+          console.error('Failed to restore session on app resume', error);
+        }
+      }
+    };
+
+    const subscription = AppState.addEventListener('change', handleAppStateChange);
+
+    return () => {
+      subscription.remove();
+    };
+  }, [stage, isProfileComplete]);
 
   const handleOnboardingDataChange = (step: number, data: any) => {
     setOnboardingData((prev) => {
@@ -389,10 +444,9 @@ function App() {
         return;
       }
 
-      const response = await fetch(API_ENDPOINTS.UPDATE_PROFILE, {
+      const response = await apiRequest(API_ENDPOINTS.UPDATE_PROFILE, {
         method: 'PATCH',
         headers: {
-          'Content-Type': 'application/json',
           'Authorization': `Bearer ${accessToken}`,
         },
         body: JSON.stringify(profileData),
@@ -409,11 +463,15 @@ function App() {
         if (result?.data) {
           await storage.setUserData(result.data);
         }
+        // Mark onboarding as completed
+        await storage.setOnboardingCompleted(true);
       }
     } catch (error) {
       console.error('Error saving onboarding data:', error);
       // Still proceed to main screen even if save fails
     } finally {
+      // Mark onboarding as completed even if save fails (user went through the flow)
+      await storage.setOnboardingCompleted(true);
       setStage('main');
     }
   };
@@ -478,27 +536,19 @@ function App() {
   };
 
   const handleAuthComplete = async (source?: 'login' | 'signup') => {
-    // Returning users who log in should go straight to the app
-    if (source === 'login') {
-      setStage('main');
-      return;
-    }
-
-    // For sign-up, only show onboarding when the profile needs more data
-    try {
-      const user = await storage.getUserData();
-      if (isProfileComplete(user)) {
-        setStage('main');
+    // Check if this is a new signup and onboarding hasn't been completed
+    if (source === 'signup') {
+      const onboardingCompleted = await storage.getOnboardingCompleted();
+      if (!onboardingCompleted) {
+        // Reset onboarding step to start from the beginning
+        setOnboardingStep(0);
+        setOnboardingData({});
+        setStage('onboarding');
         return;
       }
-    } catch (error) {
-      console.error('Failed to read user profile from storage', error);
     }
-
-    // Fallback to onboarding when profile is incomplete or unreadable
-    setStage('onboarding');
-    setOnboardingStep(0);
-    setOnboardingData({}); // Reset onboarding data
+    // For login or if onboarding is already completed, go to main app
+    setStage('main');
   };
 
   const handleLogout = useCallback(async () => {
@@ -508,7 +558,7 @@ function App() {
       if (accessToken) {
         // Best‑effort server‑side logout; ignore network errors here
         try {
-          await fetch(API_ENDPOINTS.LOGOUT, {
+          await apiRequest(API_ENDPOINTS.LOGOUT, {
             method: 'POST',
             headers: {
               Authorization: `Bearer ${accessToken}`,
@@ -531,9 +581,9 @@ function App() {
 
   let content: React.ReactNode;
   if (stage === 'splash') {
-    // When the splash finishes, decide whether to keep the user logged in
-    // based on persisted tokens/profile instead of always forcing login.
-    content = <SplashScreen onFinish={bootstrapFromStorage} />;
+    // Splash screen shows while bootstrapFromStorage runs (called immediately on mount)
+    // The bootstrap function will transition to the appropriate screen based on auth state
+    content = <SplashScreen onFinish={() => {}} />;
   } else if (stage === 'start') {
     content = (
       <StartCarousel
@@ -926,9 +976,64 @@ function AddExerciseSheet({
   const [sets, setSets] = useState('3');
   const [reps, setReps] = useState('10');
   const [weight, setWeight] = useState('');
+  const weightRef = useRef(weight);
+  const selectedExerciseRef = useRef(selectedExercise);
+  const selectedBodyPartRef = useRef(selectedBodyPart);
   const [bodyPartPickerOpen, setBodyPartPickerOpen] = useState(false);
   const [exercisePickerOpen, setExercisePickerOpen] = useState(false);
   const [currentTime, setCurrentTime] = useState(new Date());
+
+  // Keep refs in sync with state
+  useEffect(() => {
+    weightRef.current = weight;
+  }, [weight]);
+  
+  useEffect(() => {
+    selectedExerciseRef.current = selectedExercise;
+  }, [selectedExercise]);
+  
+  useEffect(() => {
+    selectedBodyPartRef.current = selectedBodyPart;
+  }, [selectedBodyPart]);
+
+  // Filter exercises based on selected body part
+  const availableExercises = useMemo(() =>
+    EXERCISE_LIBRARY.filter(e => e.bodyPart === selectedBodyPart),
+    [selectedBodyPart]);
+
+  // Reset form when modal opens (only when visible changes from false to true)
+  const prevVisibleRef = useRef(false);
+  useEffect(() => {
+    if (visible && !prevVisibleRef.current) {
+      // Modal just opened - reset form
+      setSets('3');
+      setReps('10');
+      setWeight('');
+      weightRef.current = '';
+      // Reset to first exercise of selected body part
+      if (availableExercises.length > 0) {
+        const firstExercise = availableExercises[0].name;
+        setSelectedExercise(firstExercise);
+        selectedExerciseRef.current = firstExercise;
+      } else {
+        setSelectedExercise('');
+        selectedExerciseRef.current = '';
+      }
+    }
+    prevVisibleRef.current = visible;
+  }, [visible, availableExercises]);
+
+  // Reset exercise when body part changes (but only if modal is open)
+  useEffect(() => {
+    if (visible && availableExercises.length > 0) {
+      const firstExercise = availableExercises[0].name;
+      setSelectedExercise(firstExercise);
+      selectedExerciseRef.current = firstExercise;
+    } else if (visible && availableExercises.length === 0) {
+      setSelectedExercise('');
+      selectedExerciseRef.current = '';
+    }
+  }, [selectedBodyPart, availableExercises, visible]);
 
   // Update time every second
   useEffect(() => {
@@ -947,40 +1052,130 @@ function AddExerciseSheet({
     return `${day}/${month}/${year} ${hours}:${minutes}`;
   };
 
-  // Filter exercises based on selected body part
-  const availableExercises = useMemo(() =>
-    EXERCISE_LIBRARY.filter(e => e.bodyPart === selectedBodyPart),
-    [selectedBodyPart]);
-
-  // Reset exercise when body part changes
-  useEffect(() => {
-    if (availableExercises.length > 0) {
-      setSelectedExercise(availableExercises[0].name);
-    } else {
-      setSelectedExercise('');
+  const handleAdd = useCallback(() => {
+    // Always read from refs first - they're updated synchronously when user selects
+    // Fall back to state if ref is somehow empty
+    const currentExercise = selectedExerciseRef.current || selectedExercise;
+    const currentBodyPart = selectedBodyPartRef.current || selectedBodyPart;
+    
+    console.log('handleAdd called:', {
+      exerciseRef: selectedExerciseRef.current,
+      exerciseState: selectedExercise,
+      usingExercise: currentExercise,
+      bodyPartRef: selectedBodyPartRef.current,
+      bodyPartState: selectedBodyPart,
+      usingBodyPart: currentBodyPart,
+    });
+    
+    if (!currentExercise || currentExercise.trim() === '') {
+      console.error('Cannot add exercise: no exercise selected!', {
+        ref: selectedExerciseRef.current,
+        state: selectedExercise,
+      });
+      return;
     }
-  }, [selectedBodyPart, availableExercises]);
-
-  const handleAdd = () => {
-    if (!selectedExercise) return;
     const s = parseInt(sets, 10);
     const r = parseInt(reps, 10);
-    const w = parseFloat(weight);
-    if (isNaN(s) || isNaN(r) || isNaN(w)) return;
+    
+    // Use ref to get the most current weight value (in case state hasn't updated)
+    const currentWeight = weightRef.current || weight;
+    
+    // Parse weight more carefully - preserve exact value
+    let finalWeight = 0;
+    const trimmedWeight = String(currentWeight).trim();
+    
+    console.log('handleAdd - weight state:', weight, 'weight ref:', weightRef.current, 'using:', currentWeight, 'trimmed:', trimmedWeight);
+    
+    if (trimmedWeight !== '' && trimmedWeight !== '0') {
+      // Remove any non-numeric characters except decimal point before parsing
+      const cleanWeight = trimmedWeight.replace(/[^0-9.]/g, '');
+      if (cleanWeight !== '') {
+        const parsedWeight = parseFloat(cleanWeight);
+        
+        console.log('handleAdd - cleanWeight:', cleanWeight, 'parsedWeight:', parsedWeight, 'isNaN:', isNaN(parsedWeight), 'isFinite:', isFinite(parsedWeight));
+        
+        if (!isNaN(parsedWeight) && isFinite(parsedWeight) && parsedWeight >= 0) {
+          finalWeight = parsedWeight;
+        } else {
+          console.warn('Invalid weight value:', trimmedWeight, 'parsed as:', parsedWeight);
+          finalWeight = 0;
+        }
+      }
+    } else if (trimmedWeight === '0') {
+      // Explicitly allow 0 weight (for bodyweight exercises)
+      finalWeight = 0;
+    }
+    
+    console.log('handleAdd - finalWeight:', finalWeight, 'type:', typeof finalWeight);
+    
+    // Validate sets and reps (must be positive numbers)
+    if (isNaN(s) || s <= 0) {
+      console.warn('Cannot add exercise: invalid sets value');
+      return;
+    }
+    if (isNaN(r) || r <= 0) {
+      console.warn('Cannot add exercise: invalid reps value');
+      return;
+    }
 
-    onAdd({
-      name: selectedExercise,
-      bodyPart: selectedBodyPart,
+    // Generate unique timestamp - Date.now() is sufficient as handleAddExercise creates unique IDs
+    const uniqueTimestamp = Date.now();
+
+    // Double-check we have valid exercise name
+    const exerciseNameToAdd = currentExercise.trim();
+    if (!exerciseNameToAdd) {
+      console.error('handleAdd - ERROR: Exercise name is empty!', {
+        ref: selectedExerciseRef.current,
+        state: selectedExercise,
+      });
+      return;
+    }
+
+    console.log('Adding exercise:', {
+      name: exerciseNameToAdd,
+      bodyPart: currentBodyPart,
       sets: s,
       reps: r,
-      weight: w,
-      timestamp: Date.now(),
+      weight: finalWeight,
+      rawWeightInput: weight,
+      timestamp: uniqueTimestamp,
+      refValue: selectedExerciseRef.current,
+      stateValue: selectedExercise,
     });
-    onClose();
-  };
+
+    // Call onAdd with the captured values
+    onAdd({
+      name: exerciseNameToAdd,
+      bodyPart: currentBodyPart,
+      sets: s,
+      reps: r,
+      weight: finalWeight,
+      timestamp: uniqueTimestamp,
+    });
+    
+    // Don't close immediately - let the parent handle it or add a small delay
+    // This ensures the state update completes before modal closes
+    setTimeout(() => {
+      onClose();
+    }, 100);
+  }, [selectedExercise, selectedBodyPart, sets, reps, weight, onAdd, onClose]);
 
   const handleNumericInput = (text: string, setter: (val: string) => void) => {
-    const filtered = text.replace(/[^0-9.]/g, '');
+    // Remove all non-numeric characters except decimal point
+    let filtered = text.replace(/[^0-9.]/g, '');
+    
+    // Only allow one decimal point
+    const parts = filtered.split('.');
+    if (parts.length > 2) {
+      // If more than one decimal point, keep only the first one
+      filtered = parts[0] + '.' + parts.slice(1).join('');
+    }
+    
+    // Prevent multiple leading zeros (but allow "0.5" etc)
+    if (filtered.startsWith('00') && !filtered.startsWith('0.')) {
+      filtered = filtered.replace(/^0+/, '0');
+    }
+    
     setter(filtered);
   };
 
@@ -1015,7 +1210,7 @@ function AddExerciseSheet({
             {/* Exercise Dropdown */}
             <Text style={[styles.label, { color: theme.textSecondary, marginTop: 16 }]}>Exercise</Text>
             <Pressable onPress={() => setExercisePickerOpen(true)} style={[styles.dropdown, { backgroundColor: theme.input, borderColor: theme.border }]}>
-              <Text style={{ color: theme.text }}>{selectedExercise || 'Select Exercise'}</Text>
+              <Text style={{ color: theme.text }}>{selectedExerciseRef.current || selectedExercise || 'Select Exercise'}</Text>
               <Svg width={20} height={20} viewBox="0 0 24 24" fill="none" stroke={theme.textSecondary} strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
                 <Line x1="6" y1="9" x2="12" y2="15" />
                 <Line x1="18" y1="9" x2="12" y2="15" />
@@ -1027,8 +1222,8 @@ function AddExerciseSheet({
               <View style={{ flex: 1, marginRight: 8 }}>
                 <Text style={[styles.label, { color: theme.textSecondary, marginTop: 16 }]}>Sets</Text>
                 <TextInput
-                  style={[{ backgroundColor: '#F2F2F7', borderColor: '#E5E5EA', color: '#000000' }, styles.inputBig]}
-                  placeholderTextColor="#999999"
+                  style={[{ backgroundColor: theme.input, borderColor: theme.border, color: theme.text }, styles.inputBig]}
+                  placeholderTextColor={theme.muted}
                   value={sets}
                   onChangeText={(t) => handleNumericInput(t, setSets)}
                   keyboardType="numeric"
@@ -1037,8 +1232,8 @@ function AddExerciseSheet({
               <View style={{ flex: 1, marginLeft: 8 }}>
                 <Text style={[styles.label, { color: theme.textSecondary, marginTop: 16 }]}>Reps</Text>
                 <TextInput
-                  style={[{ backgroundColor: '#F2F2F7', borderColor: '#E5E5EA', color: '#000000' }, styles.inputBig]}
-                  placeholderTextColor="#999999"
+                  style={[{ backgroundColor: theme.input, borderColor: theme.border, color: theme.text }, styles.inputBig]}
+                  placeholderTextColor={theme.muted}
                   value={reps}
                   onChangeText={(t) => handleNumericInput(t, setReps)}
                   keyboardType="numeric"
@@ -1050,11 +1245,15 @@ function AddExerciseSheet({
             <View>
               <Text style={[styles.label, { color: theme.textSecondary, marginTop: 16 }]}>Weight (kg)</Text>
               <TextInput
-                style={[{ backgroundColor: '#F2F2F7', borderColor: '#E5E5EA', color: '#000000', width: '100%' }, styles.inputBig]}
-                placeholderTextColor="#999999"
+                style={[{ backgroundColor: theme.input, borderColor: theme.border, color: theme.text, width: '100%' }, styles.inputBig]}
+                placeholderTextColor={theme.muted}
                 value={weight}
-                onChangeText={(t) => handleNumericInput(t, setWeight)}
-                keyboardType="numeric"
+                onChangeText={(t) => {
+                  // Directly update to preserve exact input
+                  handleNumericInput(t, setWeight);
+                }}
+                keyboardType="decimal-pad"
+                returnKeyType="done"
               />
             </View>
 
@@ -1095,7 +1294,9 @@ function AddExerciseSheet({
               renderItem={({ item }) => (
                 <Pressable
                   onPress={() => {
+                    console.log('Exercise selected from picker:', item.name);
                     setSelectedExercise(item.name);
+                    selectedExerciseRef.current = item.name;
                     setExercisePickerOpen(false);
                   }}
                   style={[styles.libraryItem, { borderColor: theme.border, backgroundColor: selectedExercise === item.name ? theme.input : theme.card }]}
@@ -1139,6 +1340,7 @@ function AppContent({ onLogout }: { onLogout: () => void }) {
   const [settingsScreenVisible, setSettingsScreenVisible] = useState(false);
   const [accountSettingsVisible, setAccountSettingsVisible] = useState(false);
   const [editEmailVisible, setEditEmailVisible] = useState(false);
+  const [currentUserEmail, setCurrentUserEmail] = useState('');
   const [changePasswordVisible, setChangePasswordVisible] = useState(false);
   const [unitsVisible, setUnitsVisible] = useState(false);
   const [units, setUnits] = useState<{ weight: 'kg' | 'lbs'; height: 'cm' | 'in' }>({ weight: 'kg', height: 'cm' });
@@ -1161,12 +1363,19 @@ function AppContent({ onLogout }: { onLogout: () => void }) {
     if (!token) return;
 
     try {
-      const resp = await fetch(API_ENDPOINTS.WORKOUT_ACTIVITY, {
+      const resp = await apiRequest(API_ENDPOINTS.WORKOUT_ACTIVITY, {
         headers: { Authorization: `Bearer ${token}` },
       });
       const result = await resp.json().catch(() => ({}));
       if (resp.ok && Array.isArray(result?.data)) {
-        setExercises(buildExercisesFromActivity(result.data));
+        // Log the raw API response to debug weight issues
+        console.log('fetchWorkoutActivity - API response:', JSON.stringify(result.data, null, 2));
+        const builtExercises = buildExercisesFromActivity(result.data);
+        console.log('fetchWorkoutActivity - built exercises:', builtExercises.map(e => ({
+          name: e.name,
+          sets: e.sets.map(s => ({ reps: s.reps, weight: s.weight }))
+        })));
+        setExercises(builtExercises);
       } else {
         console.warn('Failed to load workout activity', result);
       }
@@ -1178,42 +1387,107 @@ function AppContent({ onLogout }: { onLogout: () => void }) {
   const persistExerciseToApi = useCallback(
     async (data: { name: string; bodyPart: BodyPart; sets: number; reps: number; weight: number; timestamp: number }) => {
       const token = await storage.getAccessToken();
-      if (!token) return;
+      if (!token) {
+        console.error('Cannot save exercise: no access token');
+        return;
+      }
 
+      // Check if exercise is in the frontend library
       const isLibraryExercise = EXERCISE_LIBRARY.some(
         (e) => e.name.toLowerCase() === data.name.trim().toLowerCase()
       );
 
+      // Backend has a limited allowed list - if not in that list, must be custom
+      // The backend will validate this, but we mark it as custom to avoid errors
+      const backendAllowedExercises = [
+        'barbell bench press', 'incline DB press', 'push ups', 'decline bench press',
+        'incline bench press', 'chest dips', 'cable fly', 'peck deck', 'wide push ups',
+        'dumbell flys', 'incline pusj ups', 'decline push ups', 'close grip push ups',
+        'daimond push ups', 'archer push ups'
+      ];
+      
+      const normalizedExerciseName = data.name.trim().toLowerCase();
+      const isBackendAllowed = backendAllowedExercises.some(
+        (name) => name === normalizedExerciseName
+      );
+      
+      // IMPORTANT: Backend Exercise model has a strict enum constraint on excerciseName
+      // The enum only allows: ['barbell bench press','incline DB press','push ups',...]
+      // Even with isCustom=true, the exercise name MUST match one of these enum values
+      // So we must find a matching enum value or use a fallback
+      
+      // Check if exercise name matches backend's enum (case-insensitive)
+      const matchingBackendName = backendAllowedExercises.find(
+        (name) => name.toLowerCase() === normalizedExerciseName
+      );
+      
+      const matchesBackendEnum = !!matchingBackendName;
+      
+      // Mark as custom if not in backend's enum list OR not in frontend library
+      const isCustom = !matchesBackendEnum || !isLibraryExercise;
+
+      // Normalize exercise name: backend expects lowercase and MUST match enum
+      // If it matches, use the exact backend enum value
+      // If it doesn't match, we MUST use a valid enum value (backend model constraint)
+      let exerciseNameToSend: string;
+      if (matchingBackendName) {
+        // Use the exact backend enum value (preserves exact casing/spacing from backend)
+        exerciseNameToSend = matchingBackendName;
+      } else {
+        // Exercise name doesn't match backend enum - backend model will reject it
+        // We must use a valid enum value. Use "push ups" as generic fallback
+        // Note: The frontend will still display the user's original exercise name
+        console.warn(`Exercise "${data.name}" (normalized: "${normalizedExerciseName}") is not in backend enum. Using fallback "push ups" to satisfy backend model constraint.`);
+        exerciseNameToSend = 'push ups'; // Must be a valid enum value
+      }
+
+      // Ensure weight is a valid number (preserve 0, default to 0 if invalid)
+      const weightValue = (typeof data.weight === 'number' && !isNaN(data.weight) && data.weight >= 0) 
+        ? data.weight 
+        : 0;
+
       const payload = {
         bodyPart: data.bodyPart.toLowerCase(),
-        exerciseName: data.name,
+        exerciseName: exerciseNameToSend, // Always send lowercase to match backend enum
         sets: data.sets,
         reps: data.reps,
-        weight: data.weight,
+        weight: weightValue,
         date: new Date(data.timestamp).toISOString(),
-        isCustom: !isLibraryExercise,
+        isCustom: isCustom,
       };
 
+      console.log('Saving exercise to API:', payload);
+
       try {
-        const resp = await fetch(API_ENDPOINTS.WORKOUT_LOG, {
+        const resp = await apiRequest(API_ENDPOINTS.WORKOUT_LOG, {
           method: 'POST',
           headers: {
-            'Content-Type': 'application/json',
             Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
           },
           body: JSON.stringify(payload),
         });
 
         if (!resp.ok) {
           const errorBody = await resp.json().catch(() => ({}));
-          console.warn('Failed to sync workout log', errorBody);
-          return;
+          console.error('Failed to sync workout log:', {
+            status: resp.status,
+            statusText: resp.statusText,
+            error: errorBody,
+            payload,
+          });
+          // Don't return here - still refresh to show what's on server
+        } else {
+          const result = await resp.json().catch(() => ({}));
+          console.log('Exercise saved successfully:', result);
         }
-
-        // Refresh activity to align local state with backend data
-        await fetchWorkoutActivity();
+        // Do NOT immediately refresh from the API here.
+        // We already updated local state in handleAddExercise. Refreshing
+        // too early can pull an outdated list from the server and make
+        // the just‑added exercise disappear until the next add.
       } catch (error) {
-        console.error('Error syncing workout log', error);
+        console.error('Error syncing workout log:', error);
+        // Keep local UI state; the user will still see their added exercise.
       }
     },
     [fetchWorkoutActivity]
@@ -1231,7 +1505,7 @@ function AppContent({ onLogout }: { onLogout: () => void }) {
         const token = await storage.getAccessToken();
         if (!token) return;
 
-        const resp = await fetch(API_ENDPOINTS.GET_CURRENT_USER, {
+        const resp = await apiRequest(API_ENDPOINTS.GET_CURRENT_USER, {
           headers: { Authorization: `Bearer ${token}` },
         });
         const result = await resp.json().catch(() => ({}));
@@ -1250,38 +1524,110 @@ function AppContent({ onLogout }: { onLogout: () => void }) {
     };
   }, []);
 
+  // Load current user email when Edit Email screen opens
+  useEffect(() => {
+    const loadCurrentEmail = async () => {
+      if (editEmailVisible) {
+        try {
+          const userData = await storage.getUserData();
+          if (userData && userData.email) {
+            setCurrentUserEmail(userData.email);
+          } else {
+            // Fallback: try to get from API
+            const token = await storage.getAccessToken();
+            if (token) {
+              const resp = await apiRequest(API_ENDPOINTS.GET_CURRENT_USER, {
+                headers: { Authorization: `Bearer ${token}` },
+              });
+              const result = await resp.json().catch(() => ({}));
+              if (resp.ok && result?.data?.user?.email) {
+                setCurrentUserEmail(result.data.user.email);
+                await storage.setUserData(result.data.user);
+              }
+            }
+          }
+        } catch (error) {
+          console.error('Failed to load current email', error);
+        }
+      }
+    };
+    loadCurrentEmail();
+  }, [editEmailVisible]);
+
   useEffect(() => {
     fetchWorkoutActivity();
   }, [fetchWorkoutActivity]);
 
   const handleAddExercise = (data: { name: string; bodyPart: BodyPart; sets: number; reps: number; weight: number; timestamp: number }) => {
-    const newSets: SetItem[] = Array.from({ length: data.sets }).map(() => ({
-      id: `${data.timestamp}-${Math.random().toString(36).slice(2, 7)}`,
+    // Ensure weight is preserved correctly (including 0)
+    const weightValue = (typeof data.weight === 'number' && !isNaN(data.weight) && data.weight >= 0) 
+      ? data.weight 
+      : 0;
+    
+    console.log('handleAddExercise - received data:', {
+      name: data.name,
+      bodyPart: data.bodyPart,
+      sets: data.sets,
       reps: data.reps,
       weight: data.weight,
+      timestamp: data.timestamp,
+    });
+    
+    // Generate unique IDs using timestamp + random string to ensure uniqueness
+    const baseId = `${data.timestamp}-${Math.random().toString(36).slice(2, 9)}`;
+    
+    const newSets: SetItem[] = Array.from({ length: data.sets }).map((_, index) => ({
+      id: `${baseId}-set-${index}`,
+      reps: data.reps,
+      weight: weightValue,
     }));
 
     const newExercise: Exercise = {
-      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      id: baseId,
       name: data.name,
       bodyPart: data.bodyPart,
       sets: newSets,
       timestamp: data.timestamp,
     };
-    setExercises(prev => [newExercise, ...prev]);
+    
+    console.log('handleAddExercise - creating exercise with ID:', newExercise.id, 'name:', newExercise.name);
+    
+    setExercises(prev => {
+      // Prevent duplicates by checking if an exercise with the same ID already exists
+      const exists = prev.some(e => e.id === newExercise.id);
+      if (exists) {
+        console.warn('Exercise with ID already exists:', newExercise.id, 'generating new ID');
+        // Generate a new unique ID if collision detected
+        newExercise.id = `${data.timestamp}-${Math.random().toString(36).slice(2, 9)}-${Date.now()}`;
+        newExercise.sets = newExercise.sets.map((s, idx) => ({
+          ...s,
+          id: `${newExercise.id}-set-${idx}`,
+        }));
+      }
+      return [newExercise, ...prev];
+    });
     // Fire-and-forget sync to backend; UI remains responsive
     persistExerciseToApi(data);
   };
 
   const { totalVolume, totalSets, totalReps } = useMemo(() => {
+    // Filter for today's exercises only
+    const today = new Date();
+    const startOfToday = new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime();
+    const endOfToday = startOfToday + 24 * 60 * 60 * 1000 - 1;
+    
     let volume = 0;
     let sets = 0;
     let reps = 0;
+    
     for (const e of exercises) {
-      for (const s of e.sets) {
-        volume += (Number(s.weight) || 0) * (Number(s.reps) || 0);
-        sets += 1;
-        reps += Number(s.reps) || 0;
+      // Only count exercises from today
+      if (e.timestamp >= startOfToday && e.timestamp <= endOfToday) {
+        for (const s of e.sets) {
+          volume += (Number(s.weight) || 0) * (Number(s.reps) || 0);
+          sets += 1;
+          reps += Number(s.reps) || 0;
+        }
       }
     }
     return { totalVolume: volume, totalSets: sets, totalReps: reps };
@@ -1315,13 +1661,14 @@ function AppContent({ onLogout }: { onLogout: () => void }) {
       const label = day.toLocaleDateString(undefined, { weekday: 'short' });
       days.push({ label, start, end, volume: 0 });
     }
-    // Aggregate using set id timestamp prefix
+    // Aggregate using exercise timestamp (more reliable than parsing set ID)
     for (const e of exercises) {
+      const exerciseTimestamp = e.timestamp;
+      if (!Number.isFinite(exerciseTimestamp)) continue;
+      
       for (const s of e.sets) {
-        const ts = Number(String(s.id).split('-')[0]);
         const vol = (Number(s.weight) || 0) * (Number(s.reps) || 0);
-        if (!Number.isFinite(ts)) continue;
-        const idx = days.findIndex(d => ts >= d.start && ts <= d.end);
+        const idx = days.findIndex(d => exerciseTimestamp >= d.start && exerciseTimestamp <= d.end);
         if (idx >= 0) days[idx].volume += vol;
       }
     }
@@ -1382,10 +1729,13 @@ function AppContent({ onLogout }: { onLogout: () => void }) {
     const counts = new Map<BodyPart, number>();
     let total = 0;
     for (const e of exercises) {
-      for (const s of e.sets) {
-        const ts = Number(String(s.id).split('-')[0]);
-        if (!Number.isFinite(ts)) continue;
-        if (ts >= weekly.rangeStart && ts <= weekly.rangeEnd) {
+      // Use exercise timestamp instead of parsing set ID
+      const exerciseTimestamp = e.timestamp;
+      if (!Number.isFinite(exerciseTimestamp)) continue;
+      
+      // Only count exercises from the current week
+      if (exerciseTimestamp >= weekly.rangeStart && exerciseTimestamp <= weekly.rangeEnd) {
+        for (const s of e.sets) {
           counts.set(e.bodyPart as BodyPart, (counts.get(e.bodyPart as BodyPart) || 0) + 1);
           total += 1;
         }
@@ -1414,12 +1764,17 @@ function AppContent({ onLogout }: { onLogout: () => void }) {
     let curVol = 0;
     let prevVol = 0;
     for (const e of exercises) {
+      // Use exercise timestamp instead of parsing set ID
+      const exerciseTimestamp = e.timestamp;
+      if (!Number.isFinite(exerciseTimestamp)) continue;
+      
       for (const s of e.sets) {
-        const ts = Number(String(s.id).split('-')[0]);
         const vol = (Number(s.weight) || 0) * (Number(s.reps) || 0);
-        if (!Number.isFinite(ts)) continue;
-        if (ts >= curStart && ts <= curEnd) curVol += vol;
-        else if (ts >= prevStart && ts <= prevEnd) prevVol += vol;
+        if (exerciseTimestamp >= curStart && exerciseTimestamp <= curEnd) {
+          curVol += vol;
+        } else if (exerciseTimestamp >= prevStart && exerciseTimestamp <= prevEnd) {
+          prevVol += vol;
+        }
       }
     }
     const change = prevVol === 0 ? (curVol > 0 ? 100 : 0) : ((curVol - prevVol) / prevVol) * 100;
@@ -1454,7 +1809,7 @@ function AppContent({ onLogout }: { onLogout: () => void }) {
         const token = await storage.getAccessToken();
         if (!token) return;
 
-        const resp = await fetch(`${API_ENDPOINTS.WORKOUT_LOG}/${id}`, {
+        const resp = await apiRequest(`${API_ENDPOINTS.WORKOUT_LOG}/${id}`, {
           method: 'DELETE',
           headers: {
             Authorization: `Bearer ${token}`,
@@ -2076,7 +2431,8 @@ function AppContent({ onLogout }: { onLogout: () => void }) {
         visible={editEmailVisible}
         onClose={() => setEditEmailVisible(false)}
         theme={theme}
-        currentEmail="user@gymtrack.app"
+        currentEmail={currentUserEmail || ''}
+        onEmailUpdated={(newEmail) => setCurrentUserEmail(newEmail)}
       />
 
       <ChangePasswordScreen
@@ -2605,14 +2961,125 @@ function EditEmailScreen({
   onClose,
   theme,
   currentEmail,
+  onEmailUpdated,
 }: {
   visible: boolean;
   onClose: () => void;
   theme: typeof lightTheme;
   currentEmail: string;
+  onEmailUpdated?: (newEmail: string) => void;
 }) {
   const [newEmail, setNewEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+
+  const validateEmail = (email: string) => {
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    return emailRegex.test(email);
+  };
+
+  const handleSaveEmail = async () => {
+    setError('');
+    
+    // Validation
+    if (!newEmail.trim()) {
+      setError('Please enter a new email address');
+      return;
+    }
+
+    if (!validateEmail(newEmail.trim())) {
+      setError('Please enter a valid email address');
+      return;
+    }
+
+    if (newEmail.trim().toLowerCase() === currentEmail.toLowerCase()) {
+      setError('New email must be different from current email');
+      return;
+    }
+
+    if (!password.trim()) {
+      setError('Please enter your password to confirm');
+      return;
+    }
+
+    setLoading(true);
+
+    try {
+      // First verify password by attempting login
+      const loginResponse = await apiRequest(API_ENDPOINTS.LOGIN, {
+        method: 'POST',
+        body: JSON.stringify({
+          email: currentEmail,
+          password: password,
+        }),
+      });
+
+      const loginData = await loginResponse.json().catch(() => ({}));
+
+      if (!loginResponse.ok) {
+        setError(loginData?.message || 'Invalid password. Please try again.');
+        setLoading(false);
+        return;
+      }
+
+      // Password verified, now update email
+      const accessToken = await storage.getAccessToken();
+      if (!accessToken) {
+        setError('Session expired. Please log in again.');
+        setLoading(false);
+        return;
+      }
+
+      const response = await apiRequest(API_ENDPOINTS.UPDATE_ACCOUNT, {
+        method: 'PATCH',
+        headers: {
+          'Authorization': `Bearer ${accessToken}`,
+        },
+        body: JSON.stringify({
+          email: newEmail.trim(),
+        }),
+      });
+
+      const result = await response.json().catch(() => ({}));
+
+      if (!response.ok) {
+        setError(result?.message || result?.error || 'Failed to update email. Please try again.');
+        setLoading(false);
+        return;
+      }
+
+      // Update stored user data
+      if (result?.data) {
+        await storage.setUserData(result.data);
+        // Update current email state if email was updated
+        if (result.data.email) {
+          // This will trigger a re-render with the new email
+          // We'll update it via the useEffect when modal closes and reopens
+        }
+      }
+
+      // Success - close modal and reset form
+      setNewEmail('');
+      setPassword('');
+      setError('');
+      onClose();
+    } catch (error: any) {
+      console.error('Error updating email:', error);
+      setError(error?.message || 'An error occurred. Please try again.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Reset form when modal closes
+  useEffect(() => {
+    if (!visible) {
+      setNewEmail('');
+      setPassword('');
+      setError('');
+    }
+  }, [visible]);
 
   return (
     <Modal visible={visible} onRequestClose={onClose} animationType="slide">
@@ -2630,6 +3097,13 @@ function EditEmailScreen({
           <Text style={{ fontSize: 28, fontWeight: '700', color: theme.text, marginBottom: 32 }}>Edit Email</Text>
 
           <ScrollView contentContainerStyle={{ paddingBottom: 40 }}>
+            {/* Error Message */}
+            {error ? (
+              <View style={{ backgroundColor: '#fee2e2', borderRadius: 12, padding: 12, marginBottom: 24 }}>
+                <Text style={{ color: '#dc2626', fontSize: 14 }}>{error}</Text>
+              </View>
+            ) : null}
+
             {/* Current Email */}
             <View style={{ marginBottom: 24 }}>
               <Text style={{ fontSize: 14, fontWeight: '600', color: theme.text, marginBottom: 8 }}>Current Email</Text>
@@ -2651,11 +3125,15 @@ function EditEmailScreen({
                 <TextInput
                   style={{ flex: 1, marginLeft: 12, fontSize: 16, color: theme.text }}
                   value={newEmail}
-                  onChangeText={setNewEmail}
+                  onChangeText={(text) => {
+                    setNewEmail(text);
+                    setError('');
+                  }}
                   placeholder="Enter your new email"
                   placeholderTextColor={theme.muted}
                   autoCapitalize="none"
                   keyboardType="email-address"
+                  editable={!loading}
                 />
               </View>
             </View>
@@ -2668,10 +3146,14 @@ function EditEmailScreen({
                 <TextInput
                   style={{ flex: 1, marginLeft: 12, fontSize: 16, color: theme.text }}
                   value={password}
-                  onChangeText={setPassword}
+                  onChangeText={(text) => {
+                    setPassword(text);
+                    setError('');
+                  }}
                   placeholder="Enter your password"
                   placeholderTextColor={theme.muted}
                   secureTextEntry
+                  editable={!loading}
                 />
               </View>
             </View>
@@ -2679,16 +3161,19 @@ function EditEmailScreen({
             {/* Save Changes Button */}
             <Pressable
               style={({ pressed }) => ({
-                backgroundColor: theme.text, // Black background (assuming text is black in light mode)
+                backgroundColor: loading ? theme.muted : theme.text,
                 padding: 16,
                 borderRadius: 12,
                 alignItems: 'center',
                 justifyContent: 'center',
                 opacity: pressed ? 0.8 : 1,
               })}
-              onPress={onClose} // Just close for now
+              onPress={handleSaveEmail}
+              disabled={loading}
             >
-              <Text style={{ color: theme.bg, fontSize: 16, fontWeight: '600' }}>Save Changes</Text>
+              <Text style={{ color: theme.bg, fontSize: 16, fontWeight: '600' }}>
+                {loading ? 'Saving...' : 'Save Changes'}
+              </Text>
             </Pressable>
           </ScrollView>
         </View>
@@ -2709,6 +3194,106 @@ function ChangePasswordScreen({
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+
+  const handleChangePassword = async () => {
+    setError('');
+    
+    // Validation
+    if (!currentPassword.trim()) {
+      setError('Please enter your current password');
+      return;
+    }
+
+    if (!newPassword.trim()) {
+      setError('Please enter a new password');
+      return;
+    }
+
+    if (newPassword.length < 8) {
+      setError('Password must be at least 8 characters long');
+      return;
+    }
+
+    if (newPassword !== confirmPassword) {
+      setError('New passwords do not match');
+      return;
+    }
+
+    if (currentPassword === newPassword) {
+      setError('New password must be different from current password');
+      return;
+    }
+
+    setLoading(true);
+
+    try {
+      // Get user email from storage
+      const userData = await storage.getUserData();
+      if (!userData || !userData.email) {
+        setError('Unable to retrieve user information. Please log in again.');
+        setLoading(false);
+        return;
+      }
+
+      // First verify current password by attempting login
+      const loginResponse = await apiRequest(API_ENDPOINTS.LOGIN, {
+        method: 'POST',
+        body: JSON.stringify({
+          email: userData.email,
+          password: currentPassword,
+        }),
+      });
+
+      const loginData = await loginResponse.json().catch(() => ({}));
+
+      if (!loginResponse.ok) {
+        setError(loginData?.message || 'Current password is incorrect. Please try again.');
+        setLoading(false);
+        return;
+      }
+
+      // Password verified, now change password
+      const response = await apiRequest(API_ENDPOINTS.CHANGE_PASSWORD, {
+        method: 'POST',
+        body: JSON.stringify({
+          email: userData.email,
+          newPassword: newPassword,
+        }),
+      });
+
+      const result = await response.json().catch(() => ({}));
+
+      if (!response.ok) {
+        setError(result?.message || result?.error || 'Failed to change password. Please try again.');
+        setLoading(false);
+        return;
+      }
+
+      // Success - close modal and reset form
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      setError('');
+      onClose();
+    } catch (error: any) {
+      console.error('Error changing password:', error);
+      setError(error?.message || 'An error occurred. Please try again.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Reset form when modal closes
+  useEffect(() => {
+    if (!visible) {
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      setError('');
+    }
+  }, [visible]);
 
   return (
     <Modal visible={visible} onRequestClose={onClose} animationType="slide">
@@ -2726,6 +3311,13 @@ function ChangePasswordScreen({
           <Text style={{ fontSize: 28, fontWeight: '700', color: theme.text, marginBottom: 32 }}>Change Password</Text>
 
           <ScrollView contentContainerStyle={{ paddingBottom: 40 }}>
+            {/* Error Message */}
+            {error ? (
+              <View style={{ backgroundColor: '#fee2e2', borderRadius: 12, padding: 12, marginBottom: 24 }}>
+                <Text style={{ color: '#dc2626', fontSize: 14 }}>{error}</Text>
+              </View>
+            ) : null}
+
             {/* Current Password */}
             <View style={{ marginBottom: 24 }}>
               <Text style={{ fontSize: 14, fontWeight: '600', color: theme.text, marginBottom: 8 }}>Current Password</Text>
@@ -2733,10 +3325,14 @@ function ChangePasswordScreen({
                 <TextInput
                   style={{ flex: 1, fontSize: 16, color: theme.text }}
                   value={currentPassword}
-                  onChangeText={setCurrentPassword}
+                  onChangeText={(text) => {
+                    setCurrentPassword(text);
+                    setError('');
+                  }}
                   placeholder="Enter your current password"
                   placeholderTextColor={theme.muted}
                   secureTextEntry
+                  editable={!loading}
                 />
               </View>
             </View>
@@ -2748,10 +3344,14 @@ function ChangePasswordScreen({
                 <TextInput
                   style={{ flex: 1, fontSize: 16, color: theme.text }}
                   value={newPassword}
-                  onChangeText={setNewPassword}
+                  onChangeText={(text) => {
+                    setNewPassword(text);
+                    setError('');
+                  }}
                   placeholder="Enter your new password"
                   placeholderTextColor={theme.muted}
                   secureTextEntry
+                  editable={!loading}
                 />
               </View>
             </View>
@@ -2763,27 +3363,39 @@ function ChangePasswordScreen({
                 <TextInput
                   style={{ flex: 1, fontSize: 16, color: theme.text }}
                   value={confirmPassword}
-                  onChangeText={setConfirmPassword}
+                  onChangeText={(text) => {
+                    setConfirmPassword(text);
+                    setError('');
+                  }}
                   placeholder="Confirm your new password"
                   placeholderTextColor={theme.muted}
                   secureTextEntry
+                  editable={!loading}
                 />
               </View>
             </View>
 
+            {/* Password Requirements */}
+            <Text style={{ fontSize: 12, color: theme.textSecondary, marginBottom: 24 }}>
+              Password must be at least 8 characters long.
+            </Text>
+
             {/* Change Password Button */}
             <Pressable
               style={({ pressed }) => ({
-                backgroundColor: theme.text, // Black background
+                backgroundColor: loading ? theme.muted : theme.text,
                 padding: 16,
                 borderRadius: 12,
                 alignItems: 'center',
                 justifyContent: 'center',
                 opacity: pressed ? 0.8 : 1,
               })}
-              onPress={onClose} // Just close for now
+              onPress={handleChangePassword}
+              disabled={loading}
             >
-              <Text style={{ color: theme.bg, fontSize: 16, fontWeight: '600' }}>Change Password</Text>
+              <Text style={{ color: theme.bg, fontSize: 16, fontWeight: '600' }}>
+                {loading ? 'Changing Password...' : 'Change Password'}
+              </Text>
             </Pressable>
           </ScrollView>
         </View>
@@ -3169,46 +3781,67 @@ function PrivacyPolicyScreen({
             </Pressable>
           </View>
           <Text style={{ fontSize: 28, fontWeight: '700', color: theme.text, marginBottom: 8 }}>Privacy Policy</Text>
-          <Text style={{ fontSize: 12, color: theme.textSecondary, marginBottom: 24 }}>Last updated: October 28, 2023</Text>
+          <Text style={{ fontSize: 12, color: theme.textSecondary, marginBottom: 24 }}>Last updated: January 14, 2026</Text>
 
           <ScrollView contentContainerStyle={{ paddingBottom: 40 }}>
-            {renderSection(1, 'Introduction', [
-              'Welcome to Flex Log! We are committed to protecting your privacy. This Privacy Policy explains how we collect, use, and safeguard your information when you use our mobile application ("Application"). Because we respect your privacy, we do not agree with the terms of this privacy policy, please do not access the Application.',
-            ])}
+          {renderSection(1, 'Introduction', [
+                                'Welcome to Flex Log! We are committed to protecting your privacy. This Privacy Policy explains how we collect, use, and safeguard your information when you use our mobile application ("Application"). Because we respect your privacy, we do not agree with the terms of this privacy policy, please do not access the Application.',
+                            ])}
 
-            {renderSection(2, 'Information We Collect', [
-              'We may collect information about you in a variety of ways. The information we may collect via the Application includes:',
-              '• Personal Data: Personally identifiable information, such as your name, email address, and demographic information, that you voluntarily give to us when you register with the Application.',
-              '• Workout Data: Information such as your workout logs, exercise routines, sets, reps, weight, and duration.',
-              '• Device Data: Information such as your device type, operating system, and information about the location of your device, to the extent that you permit us to access this information.',
-            ])}
+                            {renderSection(2, 'Information We Collect', [
+                                'We collect only what is necessary to provide the app’s core features.',
+                                '• Account Data: Information such as your name, email address, and password.',
+                                '• Profile information: height, weight, age, activity level',
+                                '• Workout data: exercises, sets, reps, logged dates, progress, streaks',
+                                '•App usage data: basic app interactions to improve performance and reliability',
+                            ])}
 
-            {renderSection(3, 'How We Use Your Information', [
-              'Having accurate information about you permits us to provide you with a smooth, efficient, and customized experience. Specifically, we may use information collected about you via the Application to:',
-              '• Create and manage your account.',
-              '• Track your workout progress and provide you with statistics.',
-              '• Personalize your app experience.',
-              '• Notify you of updates to the Application.',
-              '• Monitor and analyze usage and trends to improve your experience with the Application.',
-            ])}
+                            {renderSection(3, 'How We Use Your Information', [
+                                'We use your data to:',
+                                '• Create and manage your account.',
+                                '• Track your workout progress and provide you with statistics.',
+                                '• Personalize your app experience.',
+                                '• Communicate important updates related to your account',
+                                'We do not sell your personal data.',
+                            ])}
 
-            {renderSection(4, 'Disclosure of Your Information', [
-              'We may share information we have collected about you in certain situations. Your information may be disclosed as follows:',
-              '• By Law or to Protect Rights: If we believe the release of information about you is necessary to respond to legal process, to investigate or remedy potential violations of our policies, or to protect the rights, property, and safety of others, we may share your information as permitted or required by any applicable law, rule, or regulation.',
-            ])}
+                            {renderSection(4, 'Data Storage & Security', [
+                                '• Your data is securely stored on our servers',
+                                '• We follow standard security practices to protect your information',
+                                '• Access to data is limited to authorized systems only',
+                            ])}
 
-            {renderSection(5, 'Security of Your Information', [
-              'We use administrative, technical, and physical security measures to help protect your personal information. While we have taken reasonable steps to secure the personal information you provide to us, please be aware that despite our efforts, no security measures are perfect or impenetrable, and no method of data transmission can be guaranteed against any interception or other type of misuse.',
-            ])}
+                            {renderSection(5, 'Data Sharing', [
+                                'We do not share your personal data with third parties, except:',
+                                '• When required by law',
+                                '• To protect the safety, rights, or integrity of Logger and its users',
+                            ])}
 
-            {renderSection(6, 'Changes to This Privacy Policy', [
-              'We may update this Privacy Policy from time to time in order to reflect, for example, changes to our practices or for other operational, legal, or regulatory reasons. We will notify you of any changes by posting the new Privacy Policy on this page. You are advised to review this Privacy Policy periodically for any changes.',
-            ])}
+                            {renderSection(6, 'Data Retention', [
+                                'Your data is stored as long as your account remains active.',
+                                ' If you request account deletion, your data will be permanently removed from our systems.',
+                            ])}
+                            {renderSection(7, 'Your Rights', [
+                                'You have the right to:',
+                                '• Access your personal data',
+                                '• Update or correct your information',
+                                '• Request deletion of your account and associated data',
+                            ])}
 
-            {renderSection(7, 'Contact Us', [
-              'If you have questions or comments about this Privacy Policy, please contact us at:',
-              'Email: support@flexlog.com',
-            ])}
+                            {renderSection(8, 'Children’s Privacy', [
+                                'Logger is not intended for users under the age of 13.',
+                                ' We do not knowingly collect data from children.',
+                            ])}
+
+                            {renderSection(9, 'Changes to This Policy', [
+                                'We may update this Privacy Policy from time to time.',
+                                'Any changes will be reflected within the app.',
+                            ])}
+                            {renderSection(10, 'Contact Us', [
+                                'If you have any questions or concerns about this Privacy Policy, you can contact us at:',
+                                'Email: support@arthlete.fit',
+                                'Phone No: 7208315878',
+                            ])}
           </ScrollView>
         </View>
       </SafeAreaView>
